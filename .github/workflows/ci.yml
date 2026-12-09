@@ -49,6 +49,6 @@ jobs:
         run: |
           docker build --tag mediamanager-proxy:ci .
           container=$(docker run --detach --rm --publish 127.0.0.1::8787 mediamanager-proxy:ci)
-          trap 'docker stop "$container" >/dev/null' EXIT
+          trap 'docker logs "$container"; docker stop -t 2 "$container" >/dev/null' EXIT
           address=$(docker port "$container" 8787/tcp)
-          curl --retry 8 --retry-connrefused --retry-delay 1 --max-time 2 --fail "http://$address/health"
+          curl --retry 8 --retry-all-errors --retry-delay 1 --max-time 2 --fail "http://$address/health"
