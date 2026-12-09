@@ -13,6 +13,8 @@ const EXPOSED_CORS_HEADERS = [
   'X-Stream-Retained-Bytes',
   'X-Stream-Stripped-Bytes',
   'X-Stream-Stripped-Tracks',
+  'X-Stream-Keep-Tracks',
+  'X-Stream-Window-Range',
 ].join(', ');
 
 const FORBIDDEN_UPSTREAM_HEADER_NAMES = new Set([
@@ -46,7 +48,7 @@ export function isPrivateOrLoopbackHost(hostname) {
     const a = Number(ipv4[1]);
     const b = Number(ipv4[2]);
     if (a > 255 || b > 255 || Number(ipv4[3]) > 255 || Number(ipv4[4]) > 255) return true;
-    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
     if (a === 169 && b === 254) return true;
     if (a === 172 && b >= 16 && b <= 31) return true;
     if (a === 192 && b === 168) return true;
@@ -55,12 +57,9 @@ export function isPrivateOrLoopbackHost(hostname) {
   }
   // IPv6 literal check
   if (host.includes(':')) {
-    if (host === '::' || host === '::1') return true;
-    if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) return true;
-    if (host.startsWith('fc') || host.startsWith('fd')) return true;
-    if (host.startsWith('::ffff:')) {
-      return isPrivateOrLoopbackHost(host.slice(7));
-    }
+    // URL normalizes mapped IPv4 into hexadecimal hextets. Only global unicast
+    // IPv6 literals are eligible under the public upstream policy.
+    return !/^[23][\da-f]{3}:/u.test(host);
   }
   return false;
 }
@@ -122,6 +121,7 @@ function buildCorsHeaders(request, env, ticketBoundOrigin) {
   headers.set('Access-Control-Max-Age', '86400');
 
   if (ticketBoundOrigin) {
+    if (rawAllowed !== '*' && !rawAllowed.split(',').some(origin => origin.trim() === ticketBoundOrigin)) return null;
     if (reqOrigin && reqOrigin !== ticketBoundOrigin) return null;
     headers.set('Access-Control-Allow-Origin', ticketBoundOrigin);
     headers.set('Vary', 'Origin');
@@ -146,6 +146,39 @@ function buildCorsHeaders(request, env, ticketBoundOrigin) {
     headers.set('Vary', 'Origin');
   }
   return headers;
+}
+
+/** @param {URL} url @param {boolean} allowPrivate */
+function allowedUpstream(url, allowPrivate) {
+  return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password
+    && (allowPrivate || !isPrivateOrLoopbackHost(url.hostname));
+}
+
+/**
+ * Validate each redirect before fetching it and restrict sealed headers to their original origin.
+ * @param {typeof fetch} fetchImpl @param {URL} initial @param {Request} request
+ * @param {Headers} headers @param {boolean} allowPrivate
+ */
+async function fetchUpstream(fetchImpl, initial, request, headers, allowPrivate) {
+  let url = initial, forward = headers;
+  for (let hop = 0; hop <= 5; hop++) {
+    /** @type {RequestInit & { cf: { cacheEverything: boolean } }} */
+    const options = { method: request.method, headers: forward, redirect: 'manual', signal: request.signal,
+      cf: { cacheEverything: false } };
+    const response = await fetchImpl(url.href, options);
+    const location = response.headers.get('Location');
+    if (!location || ![301, 302, 303, 307, 308].includes(response.status)) return response;
+    await response.body?.cancel();
+    const next = new URL(location, url);
+    if (!allowedUpstream(next, allowPrivate) || url.protocol === 'https:' && next.protocol !== 'https:') {
+      throw new Error('Rejected upstream redirect.');
+    }
+    if (next.origin !== url.origin) {
+      forward = new Headers([...forward].filter(([key]) => ['range', 'if-range', 'accept-encoding'].includes(key)));
+    }
+    url = next;
+  }
+  throw new Error('Upstream redirect limit exceeded.');
 }
 
 /**
@@ -212,12 +245,12 @@ export function createProxyFetchHandler() {
     } catch {
       return new Response('Invalid upstream URL.', { status: 400, headers: corsHeaders });
     }
-    if (upstreamUrl.protocol !== 'http:' && upstreamUrl.protocol !== 'https:') {
+    if (upstreamUrl.protocol !== 'http:' && upstreamUrl.protocol !== 'https:' || upstreamUrl.username || upstreamUrl.password) {
       return new Response('Unsupported upstream URL protocol.', { status: 400, headers: corsHeaders });
     }
 
     const allowPrivate = env.ALLOW_PRIVATE_UPSTREAM === true || env.ALLOW_PRIVATE_UPSTREAM === 'true';
-    if (!allowPrivate && isPrivateOrLoopbackHost(upstreamUrl.hostname)) {
+    if (!allowedUpstream(upstreamUrl, allowPrivate)) {
       return new Response('Upstream private network host blocked by SSRF policy.', { status: 403, headers: corsHeaders });
     }
 
@@ -247,12 +280,13 @@ export function createProxyFetchHandler() {
 
     const clientRange = request.headers.get('Range');
     const clientIfRange = request.headers.get('If-Range');
+    upstreamHeaders.set('Accept-Encoding', 'identity');
     if (windowBounds) {
       upstreamHeaders.set('Range', `bytes=${windowBounds.start}-${windowBounds.end}`);
     } else if (clientRange) {
       upstreamHeaders.set('Range', clientRange);
-      if (clientIfRange) upstreamHeaders.set('If-Range', clientIfRange);
     }
+    if (clientIfRange && (windowBounds || clientRange)) upstreamHeaders.set('If-Range', clientIfRange);
 
     // Dynamic track switching across Cues windows: allow query/header override only to select tracks
     // when stripping is enabled (or explicitly opted-in via query/header).
@@ -263,34 +297,43 @@ export function createProxyFetchHandler() {
     const effectiveKeepTracks = stripDisabled ? undefined : (overrideKeepTracks ?? ticket.keepTracks);
 
     const fetchImpl = env.upstreamFetch ?? fetch;
-    /** @type {RequestInit & { cf?: Record<string, unknown> }} */
-    const init = {
-      method: request.method,
-      headers: upstreamHeaders,
-      redirect: 'follow',
-      signal: request.signal,
-      cf: { cacheEverything: false },
-    };
-
     let upstreamRes;
     try {
-      upstreamRes = await fetchImpl(upstreamUrl.href, init);
+      upstreamRes = await fetchUpstream(fetchImpl, upstreamUrl, request, upstreamHeaders, allowPrivate);
     } catch {
       return new Response('Upstream media origin unreachable.', { status: 502, headers: corsHeaders });
     }
 
     const outHeaders = new Headers(corsHeaders);
-    for (const passHeader of ['Content-Type', 'Accept-Ranges', 'ETag', 'Last-Modified', 'Cache-Control']) {
+    for (const passHeader of ['Content-Type', 'Accept-Ranges', 'ETag', 'Last-Modified']) {
       const val = upstreamRes.headers.get(passHeader);
       if (val) outHeaders.set(passHeader, val);
     }
 
     const stripMode = ticket.mode ?? 'redirect-proxy';
+    outHeaders.set('Cache-Control', 'private, no-store');
+    outHeaders.set('X-Stream-Strip-Mode', stripMode);
     const upstreamContentLength = upstreamRes.headers.get('Content-Length');
+    const contentRange = upstreamRes.headers.get('Content-Range');
+    if (upstreamRes.headers.has('Content-Encoding') && upstreamRes.headers.get('Content-Encoding') !== 'identity') {
+      await upstreamRes.body?.cancel();
+      return new Response('Upstream media must use identity encoding.', { status: 502, headers: corsHeaders });
+    }
+    if (windowBounds && upstreamRes.ok) {
+      const { start, end } = windowBounds;
+      const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(contentRange ?? '');
+      if (upstreamRes.status !== 206 || Number(actual?.[1]) !== start || Number(actual?.[2]) !== end
+        || actual?.[3] !== '*' && Number(actual?.[3]) <= end
+        || upstreamContentLength !== null && Number(upstreamContentLength) !== end - start + 1) {
+        await upstreamRes.body?.cancel();
+        return new Response('Upstream did not serve the requested Cluster window.', { status: 502, headers: corsHeaders });
+      }
+    }
     const keepTracks =
       request.method === 'GET'
       && upstreamRes.ok
       && upstreamRes.body
+      && (windowBounds || !clientRange && upstreamRes.status === 200)
       && effectiveKeepTracks
       && effectiveKeepTracks.length > 0
         ? effectiveKeepTracks
@@ -298,11 +341,9 @@ export function createProxyFetchHandler() {
 
     if (!keepTracks) {
       if (upstreamContentLength) outHeaders.set('Content-Length', upstreamContentLength);
-      const upstreamContentRange = upstreamRes.headers.get('Content-Range');
-      if (upstreamContentRange) outHeaders.set('Content-Range', upstreamContentRange);
-      if (ticket.keepTracks?.length || overrideKeepTracks?.length) {
-        outHeaders.set('X-Stream-Strip-Mode', stripMode);
-      }
+      if (contentRange) outHeaders.set('Content-Range', contentRange);
+      outHeaders.set('X-Stream-Stripped-Bytes', '0');
+      if (request.method === 'HEAD') await upstreamRes.body?.cancel();
       return new Response(request.method === 'HEAD' ? null : upstreamRes.body, {
         status: upstreamRes.status,
         headers: outHeaders,
@@ -310,7 +351,10 @@ export function createProxyFetchHandler() {
     }
 
     // Streaming zero-copy EBML Cluster track stripping!
-    outHeaders.set('X-Stream-Strip-Mode', stripMode);
+    outHeaders.delete('Accept-Ranges');
+    outHeaders.delete('ETag');
+    outHeaders.delete('Last-Modified');
+    if (windowBounds && contentRange) outHeaders.set('X-Stream-Window-Range', contentRange);
     if (upstreamContentLength) {
       outHeaders.set('X-Stream-Raw-Bytes', upstreamContentLength);
     } else if (windowBounds) {
@@ -321,18 +365,11 @@ export function createProxyFetchHandler() {
       outHeaders.set('Content-Type', 'video/x-matroska');
     }
 
-    // When `window=start-end` is used, emit HTTP 200 stream so standard fetch readers read to clean EOF
-    // without interpreting a shrunk Content-Range length as premature truncation.
-    const status = windowBounds ? 200 : upstreamRes.status;
-    if (!windowBounds) {
-      const cr = upstreamRes.headers.get('Content-Range');
-      if (cr) outHeaders.set('Content-Range', cr);
-    }
-
-    const { stream } = createMatroskaStripStream({ keepTracks });
+    const { stream } = createMatroskaStripStream({ keepTracks,
+      windowLength: windowBounds ? windowBounds.end - windowBounds.start + 1 : undefined });
     const strippedBody = /** @type {ReadableStream<Uint8Array>} */ (upstreamRes.body).pipeThrough(stream);
     return new Response(strippedBody, {
-      status,
+      status: 200,
       headers: outHeaders,
     });
   };

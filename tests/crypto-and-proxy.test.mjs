@@ -179,6 +179,8 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(stripRes.status, 200);
   assert.equal(stripRes.headers.get('X-Stream-Strip-Mode'), 'redirect-proxy');
   assert.equal(stripRes.headers.get('X-Stream-Raw-Bytes'), String(clusterBytes.byteLength));
+  assert.equal(stripRes.headers.get('X-Stream-Window-Range'), `bytes 0-${clusterBytes.byteLength - 1}/${clusterBytes.byteLength}`);
+  for (const header of ['Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag']) assert.equal(stripRes.headers.has(header), false);
   assert.ok(stripRes.headers.get('Access-Control-Expose-Headers')?.includes('Content-Range'));
 
   const strippedBytes = new Uint8Array(await stripRes.arrayBuffer());
@@ -190,10 +192,8 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(upstreamCalls[0].headers.get('Host'), null);
   assert.equal(upstreamCalls[0].headers.get('Range'), `bytes=0-${clusterBytes.byteLength - 1}`);
 
-  // 4. Unstripped byte-range probe (`strip=0`) preserves exact 206 status, Content-Range, and Content-Length
-  const rawUrl = new URL(signedUrl);
-  rawUrl.searchParams.set('strip', '0');
-  const rangeRes = await worker.fetch(new Request(rawUrl.href, {
+  // An ordinary Range request keeps the original offsets even with signed track selections.
+  const rangeRes = await worker.fetch(new Request(signedUrl, {
     headers: { Range: 'bytes=0-9', Origin: 'https://app.mediamanager.dev' },
   }), env);
   assert.equal(rangeRes.status, 206);
@@ -201,6 +201,11 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(rangeRes.headers.get('Content-Length'), '10');
   const rawSlice = new Uint8Array(await rangeRes.arrayBuffer());
   assert.deepEqual(rawSlice, clusterBytes.subarray(0, 10));
+
+  const wrongWindow = new URL(winUrl);
+  wrongWindow.searchParams.set('window', `0-${clusterBytes.byteLength}`);
+  const rejected = await worker.fetch(new Request(wrongWindow), env);
+  assert.equal(rejected.status, 502);
 });
 
 test('Node HTTP server adapter handles streaming GET and HEAD requests end-to-end', async () => {

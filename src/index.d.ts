@@ -18,6 +18,7 @@ export declare function vintWidth(firstByte: number): number;
 export declare function concatUint8Arrays(parts: readonly Uint8Array[], totalLength: number): Uint8Array;
 export declare function createMatroskaStripStream(options: {
   keepTracks: Iterable<number>;
+  windowLength?: number;
   onStats?: (stats: MatroskaStripStats) => void;
 }): {
   stream: TransformStream<Uint8Array, Uint8Array>;

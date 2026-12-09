@@ -7,7 +7,9 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { buildSignedProxyUrl, concatUint8Arrays } from '../src/index.mjs';
 import { createNodeProxyServer } from '../src/node-server.mjs';
 
@@ -126,6 +128,22 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         savedRatio > 0.5,
         `Expected >50% bandwidth savings from stripping 6ch PCM track, got ${(savedRatio * 100).toFixed(1)}%`,
       );
+
+      const edge = new Miniflare(convertV4MiniflareOptions({
+        cf: false, modules: true, scriptPath: fileURLToPath(new URL('../src/worker.mjs', import.meta.url)),
+        modulesRules: [{ type: 'ESModule', include: ['**/*.mjs'] }],
+        compatibilityDate: '2026-10-01',
+        bindings: { PROXY_SIGNING_SECRET: secret, ALLOW_PRIVATE_UPSTREAM: 'true' },
+      }));
+      try {
+        const edgeResponse = await edge.dispatchFetch(signedUrl);
+        assert.equal(edgeResponse.status, 200);
+        assert.deepEqual(new Uint8Array(await edgeResponse.arrayBuffer()), strippedBytes);
+        const edgeRange = await edge.dispatchFetch(signedUrl, { headers: { Range: 'bytes=0-63' } });
+        assert.equal(edgeRange.status, 206);
+        assert.equal(edgeRange.headers.get('Content-Range'), `bytes 0-63/${sourceBytes.byteLength}`);
+        assert.deepEqual(new Uint8Array(await edgeRange.arrayBuffer()), sourceBytes.subarray(0, 64));
+      } finally { await edge.dispose(); }
 
       await writeFile(strippedMkv, strippedBytes);
 

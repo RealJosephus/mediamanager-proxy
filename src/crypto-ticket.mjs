@@ -194,7 +194,7 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
   if (!decoded || decoded.v !== 1 || typeof decoded.url !== 'string' || typeof decoded.exp !== 'number') {
     throw new Error('Unsupported proxy ticket payload.');
   }
-  if (decoded.exp < nowEpochSeconds) {
+  if (!Number.isSafeInteger(decoded.exp) || decoded.exp <= nowEpochSeconds) {
     throw new Error('Expired proxy ticket.');
   }
   return {

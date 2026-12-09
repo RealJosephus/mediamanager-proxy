@@ -640,17 +640,27 @@ export function concatUint8Arrays(parts, totalLength) {
  * Create a WinterCG TransformStream that rewrites Matroska Clusters to EBML unknown length
  * and zero-copy strips unselected SimpleBlock / BlockGroup payloads on the fly.
  *
- * @param {{ keepTracks: Iterable<number>, onStats?: (stats: MatroskaStripStats) => void }} options
+ * @param {{ keepTracks: Iterable<number>, windowLength?: number, onStats?: (stats: MatroskaStripStats) => void }} options
  * @returns {{ stream: TransformStream<Uint8Array, Uint8Array>, getStats: () => MatroskaStripStats }}
  */
 export function createMatroskaStripStream(options) {
   const stripper = new MatroskaClusterStripper(options.keepTracks);
+  const { windowLength } = options;
+  let bytesRead = 0;
   /** @type {TransformStream<Uint8Array, Uint8Array>} */
   const stream = new TransformStream({
     transform(chunk, controller) {
+      if (windowLength !== undefined) {
+        for (let offset = 0; offset < chunk.byteLength && bytesRead + offset < 4; offset++) {
+          if (chunk[offset] !== CLUSTER_UNKNOWN_HEADER[bytesRead + offset]) throw new Error('The byte window must start at a Matroska Cluster.');
+        }
+        bytesRead += chunk.byteLength;
+        if (bytesRead > windowLength) throw new Error('The Matroska Cluster window exceeded its declared length.');
+      }
       stripper.push(chunk, slice => controller.enqueue(slice));
     },
     flush() {
+      if (windowLength !== undefined && (bytesRead < 5 || bytesRead !== windowLength)) throw new Error('The Matroska Cluster window is truncated.');
       options.onStats?.(stripper.stats());
     },
   });
