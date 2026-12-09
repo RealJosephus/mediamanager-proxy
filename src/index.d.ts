@@ -1,0 +1,76 @@
+export interface MatroskaStripStats {
+  rawBytes: number;
+  retainedBytes: number;
+  strippedBytes: number;
+  retainedBlocks: number;
+  strippedBlocks: number;
+  clustersEmitted: number;
+  strippedTrackNumbers: number[];
+}
+
+export declare class MatroskaClusterStripper {
+  constructor(keepTracks: Iterable<number>);
+  stats(): MatroskaStripStats;
+  push(chunk: Uint8Array, emit: (slice: Uint8Array) => void): void;
+}
+
+export declare function vintWidth(firstByte: number): number;
+export declare function concatUint8Arrays(parts: readonly Uint8Array[], totalLength: number): Uint8Array;
+export declare function createMatroskaStripStream(options: {
+  keepTracks: Iterable<number>;
+  onStats?: (stats: MatroskaStripStats) => void;
+}): {
+  stream: TransformStream<Uint8Array, Uint8Array>;
+  getStats: () => MatroskaStripStats;
+};
+export declare function stripMatroskaClusterBuffer(
+  input: Uint8Array,
+  keepTracks: Iterable<number>,
+): { output: Uint8Array; stats: MatroskaStripStats };
+
+export type StreamStripTelemetryMode = 'server-proxy' | 'redirect-proxy' | 'client-proxy';
+
+export interface ProxyTicketPayload {
+  url: string;
+  exp: number;
+  sealedHeaders?: string;
+  keepTracks?: number[];
+  mode?: StreamStripTelemetryMode;
+  origin?: string;
+}
+
+export declare function toBase64Url(bytes: Uint8Array): string;
+export declare function fromBase64Url(text: string): Uint8Array<ArrayBuffer>;
+export declare function sealUpstreamHeaders(headers: Record<string, string>, sealingSecret: string): Promise<string>;
+export declare function unsealUpstreamHeaders(sealedBlob: string, sealingSecret: string): Promise<Record<string, string>>;
+export declare function signProxyTicket(payload: ProxyTicketPayload, signingSecret: string): Promise<string>;
+export declare function verifyProxyTicket(
+  token: string,
+  signingSecret: string,
+  nowEpochSeconds?: number,
+): Promise<ProxyTicketPayload>;
+export declare function buildSignedProxyUrl(input: {
+  proxyBaseUrl: string;
+  upstreamUrl: string;
+  signingSecret: string;
+  sealingSecret?: string;
+  upstreamHeaders?: Record<string, string>;
+  keepTracks?: number[];
+  ttlSeconds?: number;
+  nowEpochSeconds?: number;
+  mode?: StreamStripTelemetryMode;
+  origin?: string;
+}): Promise<string>;
+
+export interface ProxyEnv {
+  PROXY_SIGNING_SECRET: string;
+  PROXY_SEALING_SECRET?: string;
+  ALLOWED_ORIGINS?: string;
+  ALLOW_PRIVATE_UPSTREAM?: string | boolean;
+  upstreamFetch?: typeof fetch;
+  nowEpochSeconds?: () => number;
+}
+
+export declare function isPrivateOrLoopbackHost(hostname: string): boolean;
+export declare function parseKeepTracksParam(raw: string | null | undefined): number[] | undefined;
+export declare function createProxyFetchHandler(): (request: Request, env: ProxyEnv) => Promise<Response>;

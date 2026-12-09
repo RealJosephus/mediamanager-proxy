@@ -1,0 +1,248 @@
+// @ts-check
+
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+/**
+ * @param {Uint8Array} bytes
+ * @returns {string}
+ */
+export function toBase64Url(bytes) {
+  let binary = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/g, '');
+}
+
+/**
+ * @param {string} text
+ * @returns {Uint8Array<ArrayBuffer>}
+ */
+export function fromBase64Url(text) {
+  if (!/^[A-Za-z0-9_-]*$/.test(text)) {
+    throw new Error('Invalid base64url token.');
+  }
+  const padded = text.replaceAll('-', '+').replaceAll('_', '/') + '==='.slice((text.length + 3) % 4);
+  const binary = atob(padded);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
+
+/** @type {Map<string, Promise<CryptoKey>>} */
+const hmacKeyCache = new Map();
+/** @type {Map<string, Promise<CryptoKey>>} */
+const aesKeyCache = new Map();
+
+/**
+ * @param {string} secret
+ * @returns {Promise<CryptoKey>}
+ */
+function importHmacKey(secret) {
+  if (!secret || secret.length < 16) {
+    return Promise.reject(new Error('Proxy signing secret must be at least 16 characters.'));
+  }
+  let cached = hmacKeyCache.get(secret);
+  if (!cached) {
+    cached = crypto.subtle.importKey(
+      'raw',
+      encoder.encode(secret),
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign', 'verify'],
+    );
+    hmacKeyCache.set(secret, cached);
+  }
+  return cached;
+}
+
+/**
+ * Derive a 256-bit AES-GCM key from an arbitrary sealing secret via SHA-256.
+ * @param {string} secret
+ * @returns {Promise<CryptoKey>}
+ */
+function importSealingKey(secret) {
+  if (!secret || secret.length < 16) {
+    return Promise.reject(new Error('Proxy sealing secret must be at least 16 characters.'));
+  }
+  let cached = aesKeyCache.get(secret);
+  if (!cached) {
+    cached = (async () => {
+      const digest = await crypto.subtle.digest('SHA-256', encoder.encode(`mediamanager-seal-v1:${secret}`));
+      return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    })();
+    aesKeyCache.set(secret, cached);
+  }
+  return cached;
+}
+
+/**
+ * Seal sensitive upstream anti-hotlink headers (`Referer`, `User-Agent`, `Cookie`, `Authorization`, etc.)
+ * with AES-256-GCM so browser clients never inspect raw upstream tokens or cookies.
+ *
+ * @param {Record<string, string>} headers
+ * @param {string} sealingSecret
+ * @returns {Promise<string>}
+ */
+export async function sealUpstreamHeaders(headers, sealingSecret) {
+  const key = await importSealingKey(sealingSecret);
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const normalized = /** @type {Record<string, string>} */ ({});
+  for (const [k, v] of Object.entries(headers)) {
+    const trimmedKey = k.trim();
+    if (!trimmedKey || typeof v !== 'string') continue;
+    normalized[trimmedKey] = v;
+  }
+  const plaintext = encoder.encode(JSON.stringify(normalized));
+  const ciphertext = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext));
+  const combined = new Uint8Array(12 + ciphertext.byteLength);
+  combined.set(iv, 0);
+  combined.set(ciphertext, 12);
+  return toBase64Url(combined);
+}
+
+/**
+ * Decrypt AES-256-GCM sealed upstream headers.
+ *
+ * @param {string} sealedBlob
+ * @param {string} sealingSecret
+ * @returns {Promise<Record<string, string>>}
+ */
+export async function unsealUpstreamHeaders(sealedBlob, sealingSecret) {
+  const key = await importSealingKey(sealingSecret);
+  const combined = fromBase64Url(sealedBlob);
+  if (combined.byteLength < 28) {
+    throw new Error('Sealed header payload is truncated.');
+  }
+  const iv = combined.subarray(0, 12);
+  const ciphertext = combined.subarray(12);
+  const plaintext = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+  const parsed = JSON.parse(decoder.decode(plaintext));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid sealed header dictionary.');
+  }
+  const out = /** @type {Record<string, string>} */ ({});
+  for (const [k, v] of Object.entries(parsed)) {
+    if (typeof k === 'string' && typeof v === 'string') out[k] = v;
+  }
+  return out;
+}
+
+/**
+ * @typedef {Object} ProxyTicketPayload
+ * @property {string} url Upstream HTTP(S) media URL.
+ * @property {number} exp Unix epoch timestamp in seconds when the ticket expires.
+ * @property {string} [sealedHeaders] Optional AES-256-GCM sealed anti-hotlink headers.
+ * @property {number[]} [keepTracks] Optional 1-based Matroska track numbers to retain.
+ * @property {'server-proxy' | 'redirect-proxy' | 'client-proxy'} [mode] Telemetry mode header value.
+ * @property {string} [origin] Optional bound browser Origin restriction.
+ */
+
+/**
+ * Sign a short-lived stateless proxy ticket with HMAC-SHA256.
+ *
+ * @param {ProxyTicketPayload} payload
+ * @param {string} signingSecret
+ * @returns {Promise<string>}
+ */
+export async function signProxyTicket(payload, signingSecret) {
+  if (!payload || typeof payload.url !== 'string' || !/^https?:\/\//i.test(payload.url)) {
+    throw new Error('Proxy ticket requires an http(s) upstream URL.');
+  }
+  if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp)) {
+    throw new Error('Proxy ticket requires a finite expiration timestamp.');
+  }
+  const key = await importHmacKey(signingSecret);
+  const canonical = {
+    v: 1,
+    url: payload.url,
+    exp: Math.floor(payload.exp),
+    ...(payload.sealedHeaders ? { sh: payload.sealedHeaders } : {}),
+    ...(payload.keepTracks?.length ? { kt: payload.keepTracks.map(Number).filter(n => Number.isInteger(n) && n > 0) } : {}),
+    ...(payload.mode ? { m: payload.mode } : {}),
+    ...(payload.origin ? { o: payload.origin } : {}),
+  };
+  const bodyB64 = toBase64Url(encoder.encode(JSON.stringify(canonical)));
+  const sigBytes = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(bodyB64)));
+  return `${bodyB64}.${toBase64Url(sigBytes)}`;
+}
+
+/**
+ * Verify a signed proxy ticket and return its validated payload.
+ *
+ * @param {string} token
+ * @param {string} signingSecret
+ * @param {number} [nowEpochSeconds]
+ * @returns {Promise<ProxyTicketPayload>}
+ */
+export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = Math.floor(Date.now() / 1000)) {
+  const dot = typeof token === 'string' ? token.indexOf('.') : -1;
+  if (dot <= 0 || dot === token.length - 1 || token.indexOf('.', dot + 1) !== -1) {
+    throw new Error('Malformed proxy ticket.');
+  }
+  const bodyB64 = token.slice(0, dot);
+  const sigB64 = token.slice(dot + 1);
+  const key = await importHmacKey(signingSecret);
+  const valid = await crypto.subtle.verify('HMAC', key, fromBase64Url(sigB64), encoder.encode(bodyB64));
+  if (!valid) {
+    throw new Error('Invalid proxy ticket signature.');
+  }
+  const decoded = JSON.parse(decoder.decode(fromBase64Url(bodyB64)));
+  if (!decoded || decoded.v !== 1 || typeof decoded.url !== 'string' || typeof decoded.exp !== 'number') {
+    throw new Error('Unsupported proxy ticket payload.');
+  }
+  if (decoded.exp < nowEpochSeconds) {
+    throw new Error('Expired proxy ticket.');
+  }
+  return {
+    url: decoded.url,
+    exp: decoded.exp,
+    sealedHeaders: typeof decoded.sh === 'string' ? decoded.sh : undefined,
+    keepTracks: Array.isArray(decoded.kt) ? decoded.kt.filter((/** @type {unknown} */ n) => typeof n === 'number' && Number.isInteger(n) && n > 0) : undefined,
+    mode: decoded.m === 'server-proxy' || decoded.m === 'redirect-proxy' || decoded.m === 'client-proxy' ? decoded.m : undefined,
+    origin: typeof decoded.o === 'string' ? decoded.o : undefined,
+  };
+}
+
+/**
+ * Build a ready-to-fetch signed proxy URL for `redirect-proxy`, `proxy-via-server`, or `client-proxy` flows.
+ *
+ * @param {{
+ *   proxyBaseUrl: string,
+ *   upstreamUrl: string,
+ *   signingSecret: string,
+ *   sealingSecret?: string,
+ *   upstreamHeaders?: Record<string, string>,
+ *   keepTracks?: number[],
+ *   ttlSeconds?: number,
+ *   nowEpochSeconds?: number,
+ *   mode?: 'server-proxy' | 'redirect-proxy' | 'client-proxy',
+ *   origin?: string,
+ * }} input
+ * @returns {Promise<string>}
+ */
+export async function buildSignedProxyUrl(input) {
+  const base = new URL(input.proxyBaseUrl);
+  const now = input.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
+  const ttl = input.ttlSeconds ?? 900;
+  let sealedHeaders;
+  if (input.upstreamHeaders && Object.keys(input.upstreamHeaders).length > 0) {
+    const sealSecret = input.sealingSecret ?? input.signingSecret;
+    sealedHeaders = await sealUpstreamHeaders(input.upstreamHeaders, sealSecret);
+  }
+  const ticket = await signProxyTicket({
+    url: input.upstreamUrl,
+    exp: now + ttl,
+    sealedHeaders,
+    keepTracks: input.keepTracks,
+    mode: input.mode ?? 'redirect-proxy',
+    origin: input.origin,
+  }, input.signingSecret);
+
+  const target = new URL('stream', base.href.endsWith('/') ? base.href : `${base.href}/`);
+  target.searchParams.set('ticket', ticket);
+  return target.href;
+}
