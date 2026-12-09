@@ -228,9 +228,9 @@ export function createProxyFetchHandler() {
     let ticket;
     try {
       const now = env.nowEpochSeconds ? env.nowEpochSeconds() : Math.floor(Date.now() / 1000);
-      ticket = await verifyProxyTicket(rawTicket, signingSecret, now);
+      ticket = await verifyProxyTicket(rawTicket, signingSecret, now, env.PROXY_SEALING_SECRET || signingSecret);
     } catch (error) {
-      const msg = error instanceof Error ? error.message : 'Invalid ticket.';
+      const msg = error instanceof Error && error.name === 'Error' ? error.message : 'Invalid ticket.';
       return new Response(msg, { status: 401, headers: corsPreflight ?? undefined });
     }
 

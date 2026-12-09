@@ -5,6 +5,7 @@ import test from 'node:test';
 import {
   buildSignedProxyUrl,
   concatUint8Arrays,
+  fromBase64Url,
   isPrivateOrLoopbackHost,
   sealUpstreamHeaders,
   signProxyTicket,
@@ -160,6 +161,7 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
     upstreamUrl: 'https://storage.example.org/movies/sample.mkv',
     signingSecret: SIGN_SECRET,
     sealingSecret: SEAL_SECRET,
+    sealUpstreamUrl: true,
     upstreamHeaders: {
       Referer: 'https://drive.example.org/',
       Cookie: 'drive_auth=tok123',
@@ -169,6 +171,9 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
     nowEpochSeconds: 1000,
     mode: 'redirect-proxy',
   });
+  const ticketBody = new URL(signedUrl).searchParams.get('ticket')?.split('.')[0];
+  assert.ok(ticketBody);
+  assert.doesNotMatch(new TextDecoder().decode(fromBase64Url(ticketBody)), /storage\.example|drive_auth/);
 
   const winUrl = new URL(signedUrl);
   winUrl.searchParams.set('window', `0-${clusterBytes.byteLength - 1}`);

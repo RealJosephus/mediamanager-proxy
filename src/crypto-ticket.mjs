@@ -135,6 +135,7 @@ export async function unsealUpstreamHeaders(sealedBlob, sealingSecret) {
  * @typedef {Object} ProxyTicketPayload
  * @property {string} url Upstream HTTP(S) media URL.
  * @property {number} exp Unix epoch timestamp in seconds when the ticket expires.
+ * @property {string} [sealedUrl] Optional encrypted upstream URL for private query credentials.
  * @property {string} [sealedHeaders] Optional AES-256-GCM sealed anti-hotlink headers.
  * @property {number[]} [keepTracks] Optional 1-based Matroska track numbers to retain.
  * @property {'server-proxy' | 'redirect-proxy' | 'client-proxy'} [mode] Telemetry mode header value.
@@ -158,7 +159,7 @@ export async function signProxyTicket(payload, signingSecret) {
   const key = await importHmacKey(signingSecret);
   const canonical = {
     v: 1,
-    url: payload.url,
+    ...(payload.sealedUrl ? { su: payload.sealedUrl } : { url: payload.url }),
     exp: Math.floor(payload.exp),
     ...(payload.sealedHeaders ? { sh: payload.sealedHeaders } : {}),
     ...(payload.keepTracks?.length ? { kt: payload.keepTracks.map(Number).filter(n => Number.isInteger(n) && n > 0) } : {}),
@@ -176,9 +177,10 @@ export async function signProxyTicket(payload, signingSecret) {
  * @param {string} token
  * @param {string} signingSecret
  * @param {number} [nowEpochSeconds]
+ * @param {string} [sealingSecret]
  * @returns {Promise<ProxyTicketPayload>}
  */
-export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = Math.floor(Date.now() / 1000)) {
+export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = Math.floor(Date.now() / 1000), sealingSecret = signingSecret) {
   const dot = typeof token === 'string' ? token.indexOf('.') : -1;
   if (dot <= 0 || dot === token.length - 1 || token.indexOf('.', dot + 1) !== -1) {
     throw new Error('Malformed proxy ticket.');
@@ -191,14 +193,16 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
     throw new Error('Invalid proxy ticket signature.');
   }
   const decoded = JSON.parse(decoder.decode(fromBase64Url(bodyB64)));
-  if (!decoded || decoded.v !== 1 || typeof decoded.url !== 'string' || typeof decoded.exp !== 'number') {
+  if (!decoded || decoded.v !== 1 || typeof decoded.exp !== 'number') {
     throw new Error('Unsupported proxy ticket payload.');
   }
   if (!Number.isSafeInteger(decoded.exp) || decoded.exp <= nowEpochSeconds) {
     throw new Error('Expired proxy ticket.');
   }
+  const url = typeof decoded.su === 'string' ? (await unsealUpstreamHeaders(decoded.su, sealingSecret)).url : decoded.url;
+  if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('Invalid ticket upstream URL.');
   return {
-    url: decoded.url,
+    url,
     exp: decoded.exp,
     sealedHeaders: typeof decoded.sh === 'string' ? decoded.sh : undefined,
     keepTracks: Array.isArray(decoded.kt) ? decoded.kt.filter((/** @type {unknown} */ n) => typeof n === 'number' && Number.isInteger(n) && n > 0) : undefined,
@@ -216,6 +220,7 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
  *   signingSecret: string,
  *   sealingSecret?: string,
  *   upstreamHeaders?: Record<string, string>,
+ *   sealUpstreamUrl?: boolean,
  *   keepTracks?: number[],
  *   ttlSeconds?: number,
  *   nowEpochSeconds?: number,
@@ -228,15 +233,16 @@ export async function buildSignedProxyUrl(input) {
   const base = new URL(input.proxyBaseUrl);
   const now = input.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
   const ttl = input.ttlSeconds ?? 900;
+  const sealSecret = input.sealingSecret ?? input.signingSecret;
   let sealedHeaders;
   if (input.upstreamHeaders && Object.keys(input.upstreamHeaders).length > 0) {
-    const sealSecret = input.sealingSecret ?? input.signingSecret;
     sealedHeaders = await sealUpstreamHeaders(input.upstreamHeaders, sealSecret);
   }
   const ticket = await signProxyTicket({
     url: input.upstreamUrl,
     exp: now + ttl,
     sealedHeaders,
+    sealedUrl: input.sealUpstreamUrl ? await sealUpstreamHeaders({ url: input.upstreamUrl }, sealSecret) : undefined,
     keepTracks: input.keepTracks,
     mode: input.mode ?? 'redirect-proxy',
     origin: input.origin,

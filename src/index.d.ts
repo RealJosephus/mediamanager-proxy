@@ -34,6 +34,7 @@ export type StreamStripTelemetryMode = 'server-proxy' | 'redirect-proxy' | 'clie
 export interface ProxyTicketPayload {
   url: string;
   exp: number;
+  sealedUrl?: string;
   sealedHeaders?: string;
   keepTracks?: number[];
   mode?: StreamStripTelemetryMode;
@@ -49,6 +50,7 @@ export declare function verifyProxyTicket(
   token: string,
   signingSecret: string,
   nowEpochSeconds?: number,
+  sealingSecret?: string,
 ): Promise<ProxyTicketPayload>;
 export declare function buildSignedProxyUrl(input: {
   proxyBaseUrl: string;
@@ -56,6 +58,7 @@ export declare function buildSignedProxyUrl(input: {
   signingSecret: string;
   sealingSecret?: string;
   upstreamHeaders?: Record<string, string>;
+  sealUpstreamUrl?: boolean;
   keepTracks?: number[];
   ttlSeconds?: number;
   nowEpochSeconds?: number;
