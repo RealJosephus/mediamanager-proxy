@@ -177,24 +177,26 @@ test('single 4 MiB Blu-ray Cluster window strips redundant lossless tracks in < 
   const windowBuf = makeCluster(4000, blocks, { withCrcAndPrevSize: true });
   assert.ok(windowBuf.byteLength > 4 * 1024 * 1024);
 
-  // Warm up JIT once
-  stripMatroskaClusterBuffer(windowBuf, [1, 2]);
-
-  const iterations = 10;
-  const t0 = performance.now();
-  let lastResult;
-  for (let i = 0; i < iterations; i++) {
-    lastResult = stripMatroskaClusterBuffer(windowBuf, [1, 2]);
+  function runWindow() {
+    const stripper = new MatroskaClusterStripper([1, 2]);
+    let emitted = 0;
+    for (let offset = 0; offset < windowBuf.byteLength; offset += 64 * 1024) {
+      stripper.push(windowBuf.subarray(offset, offset + 64 * 1024), chunk => { emitted += chunk.byteLength; });
+    }
+    return { ...stripper.stats(), emitted };
   }
-  const avgMs = (performance.now() - t0) / iterations;
+  for (let i = 0; i < 10; i++) runWindow();
+  const iterations = 40;
+  const start = process.threadCpuUsage();
+  for (let i = 0; i < iterations; i++) runWindow();
+  const cpu = process.threadCpuUsage(start);
+  const avgMs = (cpu.user + cpu.system) / (iterations * 1000);
 
-  assert.ok(lastResult);
-  assert.equal(lastResult.stats.retainedBlocks, 96);
-  assert.equal(lastResult.stats.strippedBlocks, 32);
-  assert.ok(
-    avgMs < 5, // Target < 2 ms (allow slight CI VM jitter up to 5 ms while logging actual sub-millisecond timing)
-    `Expected < 5 ms per 4 MiB Cluster window, measured ${avgMs.toFixed(3)} ms`,
-  );
+  const lastResult = runWindow();
+  assert.equal(lastResult.retainedBlocks, 96);
+  assert.equal(lastResult.strippedBlocks, 32);
+  assert.equal(lastResult.retainedBytes, lastResult.emitted);
+  assert.ok(avgMs < 2, `Expected < 2 ms CPU per 4 MiB Cluster window, measured ${avgMs.toFixed(3)} ms`);
 });
 
 test('rejects empty keepTracks configuration', () => {

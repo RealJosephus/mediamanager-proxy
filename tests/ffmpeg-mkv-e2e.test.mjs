@@ -7,9 +7,8 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
+import { Miniflare } from 'miniflare';
 import { buildSignedProxyUrl, concatUint8Arrays } from '../src/index.mjs';
 import { createNodeProxyServer } from '../src/node-server.mjs';
 
@@ -129,12 +128,13 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         `Expected >50% bandwidth savings from stripping 6ch PCM track, got ${(savedRatio * 100).toFixed(1)}%`,
       );
 
-      const edge = new Miniflare(convertV4MiniflareOptions({
-        cf: false, modules: true, scriptPath: fileURLToPath(new URL('../src/worker.mjs', import.meta.url)),
-        modulesRules: [{ type: 'ESModule', include: ['**/*.mjs'] }],
-        compatibilityDate: '2026-10-01',
-        bindings: { PROXY_SIGNING_SECRET: secret, ALLOW_PRIVATE_UPSTREAM: 'true' },
-      }));
+      const modules = await Promise.all(['worker.mjs', 'proxy-handler.mjs', 'crypto-ticket.mjs', 'ebml-strip.mjs'].map(async name =>
+        [name, { type: /** @type {const} */ ('esm'), contents: await readFile(new URL('../src/' + name, import.meta.url), 'utf8') }]));
+      const edge = new Miniflare({ cf: false, workers: [{ config: {
+        name: 'mediamanager-proxy', compatibilityDate: '2026-10-01',
+        manifest: { mainModule: 'worker.mjs', modules: Object.fromEntries(modules) },
+        env: { PROXY_SIGNING_SECRET: { type: 'text', value: secret }, ALLOW_PRIVATE_UPSTREAM: { type: 'text', value: 'true' } },
+      } }] });
       try {
         const edgeResponse = await edge.dispatchFetch(signedUrl);
         assert.equal(edgeResponse.status, 200);
