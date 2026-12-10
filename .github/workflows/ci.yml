@@ -44,11 +44,39 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Verify the source archive and deployable Node and Worker package
+        if: runner.os == 'Linux'
+        run: |
+          node tools/package-release.mjs release dist
+          work="$RUNNER_TEMP/packaged-proxy"
+          mkdir -p "$work/source"
+          tar -xzf dist/*-source.tar.gz -C "$work/source" --strip-components=1
+          tar -xzf dist/*.tgz -C "$work"
+          jq -r '.artifacts[] | "\(.sha256)  \(.file)"' dist/build-manifest.json | (cd dist && sha256sum -c -)
+          jq -er --arg sha "$GITHUB_SHA" '.source.revision == $sha' "$work/package/build-manifest.json"
+          jq -r '.files[] | "\(.sha256)  \(.file)"' "$work/package/build-manifest.json" | (cd "$work/package" && sha256sum -c -)
+          cmp "$work/package/package-lock.json" "$work/source/package-lock.json"
+          cmp "$work/package/THIRD-PARTY-NOTICES.txt" dist/THIRD-PARTY-NOTICES.txt
+          cp -r "$work/source/tests" "$work/package/tests"
+          ln -s "$GITHUB_WORKSPACE/node_modules" "$work/package/node_modules"
+          node --test "$work/package/tests/ffmpeg-mkv-e2e.test.mjs"
       - name: Boot the self-hosted Docker image
         if: runner.os == 'Linux'
         run: |
-          docker build --tag mediamanager-proxy:ci .
+          docker build --build-arg SOURCE_REVISION="$GITHUB_SHA" --build-arg SOURCE_DATE_EPOCH="$(git show -s --format=%ct)" \
+            --tag mediamanager-proxy:ci "$RUNNER_TEMP/packaged-proxy/source"
           container=$(docker run --detach --rm --publish 127.0.0.1::8787 mediamanager-proxy:ci)
           trap 'docker logs "$container"; docker stop -t 2 "$container" >/dev/null' EXIT
           address=$(docker port "$container" 8787/tcp)
           curl --retry 8 --retry-all-errors --retry-delay 1 --max-time 2 --fail "http://$address/health"
+          docker exec "$container" node -e "const m=require('./build-manifest.json'); if (m.source.revision!==process.argv[1] || m.container.node.version!==process.versions.node) process.exit(1)" "$GITHUB_SHA"
+          docker save mediamanager-proxy:ci | gzip -n >dist/mediamanager-proxy-linux-amd64.tar.gz
+          node tools/package-release.mjs release dist dist/mediamanager-proxy-linux-amd64.tar.gz \
+            "$(docker image inspect --format '{{.Id}}' mediamanager-proxy:ci)"
+          jq -r '.artifacts[] | "\(.sha256)  \(.file)"' dist/build-manifest.json | (cd dist && sha256sum -c -)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: runner.os == 'Linux'
+        with:
+          name: mediamanager-proxy-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
