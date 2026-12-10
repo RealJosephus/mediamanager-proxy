@@ -10,7 +10,7 @@ const nodeRevision = '5ce7963b998f5e944b6f18def1dbe23e7e2e164d';
 const nodeLicenseSha256 = '0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b';
 const manifestName = 'build-manifest.json';
 const noticesName = 'THIRD-PARTY-NOTICES.txt';
-const runtimePaths = ['src', 'package.json', 'package-lock.json', 'LICENSE', 'wrangler.toml'];
+const runtimePaths = ['src', 'package.json', 'package-lock.json', 'LICENSE', 'README.md', 'wrangler.toml'];
 
 async function digest(path) {
   const hash = createHash('sha256');

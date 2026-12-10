@@ -1,0 +1,40 @@
+# MediaManager streaming proxy
+
+The Node and Worker entry points serve short-lived HMAC-signed media URLs. A raw HTTP Range uses the original file coordinates. On a signed Cluster window the proxy removes unselected Matroska blocks as it reads the origin response.
+
+## Enable a Jellyfin or Emby profile
+
+The media-server operator mounts the ticket issuer at the media API origin. The player can then fetch the sealed ticket from that origin and use a separate host for media delivery. Both routes run the same proxy configuration.
+
+1. Set a random server-side `PROXY_SIGNING_SECRET` and `PROXY_SEALING_SECRET` on the issuer and stream service. For example, generate each value with `openssl rand -hex 32`.
+2. Set `CLIENT_PROXY_PUBLIC_URL` to the public stream base, for example `https://edge.example.net/movies/`. Route `/movies/stream` to this proxy, preserving the public Host, path and query.
+3. Set `ALLOWED_ORIGINS` to the exact Web player origin, for example `https://watch.example.net`. Separate additional trusted player origins with commas. Profile issuance requires an explicit matching origin.
+4. Set `CLIENT_PROXY_PROFILES` to a JSON array of operator approvals. Each `source` is the canonical media **API root**, including any reverse-proxy prefix and Emby's `/emby/`. Use the source account ID returned for the signed-in user and a fresh revision for each approval.
+
+   ```json
+   [
+     { "source": "https://library.example.net/jellyfin/", "userId": "0123456789abcdef0123456789abcdef", "revision": "approval-2026-01" }
+   ]
+   ```
+
+5. At that source origin route exactly `<api-root>/mediamanager-proxy/tickets` to the issuer, preserving Host and path. Keep the ordinary source API and media routes pointed at the media server. For the example above, an nginx location on `library.example.net` would be
+
+   ```nginx
+   location = /jellyfin/mediamanager-proxy/tickets {
+       proxy_set_header Host $http_host;
+       proxy_pass http://profile_proxy;
+   }
+   ```
+
+   Use HTTPS on public routes. HTTP loopback is supported for local installs. Enable `ALLOW_PRIVATE_UPSTREAM=true` for explicitly trusted LAN installations that require private upstreams. Scope access logs on the stream route to the path so they omit bearer ticket queries. The issuer, stream service and media API should be excluded from shared response caching.
+6. In the client connection form select **Use an operator-approved MKV proxy for Web playback on this account** and enter the stream base from step 2. For an existing slot, open **Sources → Web MKV proxy** under that account. **Turn off proxy** withdraws consent for subsequent reads. A new connection starts with the switch off.
+
+Apply the media API's ingress restrictions to the issuer location. The issuer accepts the account's existing session token on the source-origin POST. It checks `Users/Me`, playback permission, remote access policy, and direct playback of the selected edition using the player's actual codec profile. It constructs the static media route itself. The stream service checks the signed ticket, current profile approval and browser origin on every request, then uses the sealed source token on the approved media route. Authenticated requests and window fetches reject redirects.
+
+Tickets last five minutes. During playback the player can renew the current stream through its owning slot. To revoke an operator approval, remove its row on **every serving instance** and reload the configuration. Use a new revision if the same profile is later approved again. Removing or rotating the row rejects already issued tickets on their next read. Revoking the source login also revokes access at the media API. An in-flight bounded read can finish.
+
+## Playback capability
+
+Web and PWA decoder playback can strip unselected **embedded audio** from finite, indexed, multi-audio Matroska DirectPlay streams. Video, subtitle and other tracks remain available. Track changes acquire a fresh selection at the current playback position. Ordinary metadata reads use raw byte ranges. Only complete supported Clusters are compacted, and Clusters with relative subtitle positions retain their original bytes. The decoder reconstructs source byte offsets locally for seeking.
+
+The SDK carries the original source URL separately from the signed window descriptor. Native libmpv, TV, HLS, transcodes, live streams and unsupported files use their negotiated delivery route. Missing consent or an older saved boolean without a matching endpoint produces no ticket request. Unavailable authorization, an unusable index or a failed window read falls back to the original authorized stream. The Web statistics panel reports the observed route, media bytes received, savings and fallback reason.

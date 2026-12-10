@@ -5,7 +5,7 @@ WORKDIR /build
 COPY Dockerfile ./
 COPY tools/package-release.mjs ./tools/
 COPY tools/third-party/node-LICENSE.txt ./tools/third-party/
-COPY package.json package-lock.json LICENSE wrangler.toml /app/
+COPY package.json package-lock.json LICENSE README.md wrangler.toml /app/
 COPY src /app/src
 ARG SOURCE_REVISION
 RUN node tools/package-release.mjs container /app

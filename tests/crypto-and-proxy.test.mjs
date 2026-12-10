@@ -18,6 +18,114 @@ import worker from '../src/worker.mjs';
 const SIGN_SECRET = 'test-signing-secret-32-chars-minimum!!';
 const SEAL_SECRET = 'test-sealing-secret-32-chars-minimum!!';
 
+test('profile issuer checks current source permissions and binds finite reads to the active grant, edition and player origin', async () => {
+  const source = 'https://library.example/emby/', origin = 'https://player.example';
+  const profile = { source, userId: 'viewer', revision: 'approval-1' };
+  const issuer = source + 'mediamanager-proxy/tickets';
+  const selection = { userId: 'viewer', itemId: '17', mediaSourceId: 'edition_9', playSessionId: 'playing', deviceId: 'device',
+    audioStreamIndex: 1, directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } };
+  const headers = { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'user-session' };
+  let now = 1000, mediaReads = 0, calls = 0, direct = true, canPlay = true, userId = profile.userId, mediaStatus = 206;
+  let externalAudio = false, planLimited = false;
+  /** @type {import('../src/proxy-handler.mjs').ProxyEnv} */
+  const env = {
+    PROXY_SIGNING_SECRET: SIGN_SECRET, PROXY_SEALING_SECRET: SEAL_SECRET,
+    CLIENT_PROXY_PUBLIC_URL: 'https://edge.example/proxy/', CLIENT_PROXY_PROFILES: JSON.stringify([profile]),
+    ALLOWED_ORIGINS: origin, nowEpochSeconds: () => now,
+    async upstreamFetch(input, init) {
+      const req = new Request(input, init);
+      assert.equal(req.redirect, 'manual');
+      assert.equal(new URL(req.url).origin, new URL(source).origin);
+      assert.equal(req.headers.get('Cookie'), null);
+      calls++;
+      if (req.headers.get('Authorization') !== 'MediaBrowser Client="MediaManager Proxy", DeviceId="device", Token="user-session"') {
+        return new Response(null, { status: 401 });
+      }
+      if (req.url === source + 'Users/Me') return Response.json({ Id: userId, Policy: { EnableMediaPlayback: canPlay } });
+      const url = new URL(req.url);
+      if (url.pathname === '/emby/Items/17/PlaybackInfo') {
+        assert.equal(url.searchParams.get('IsPlayback'), 'true');
+        if (planLimited) return Response.json({ ErrorCode: 'PlanLimitExceeded', MediaSources: [] });
+        assert.equal(url.searchParams.get('EnableTranscoding'), 'false');
+        assert.equal(url.searchParams.get('MediaSourceId'), selection.mediaSourceId);
+        assert.deepEqual((await req.json()).DeviceProfile.DirectPlayProfiles, [{ Type: 'Video', ...selection.directPlayProfile }]);
+        return Response.json({ MediaSources: [{ Id: selection.mediaSourceId, SupportsDirectPlay: direct, Container: 'mkv',
+          MediaStreams: [{ Type: 'Video', Index: 0 }, { Type: 'Audio', Index: 1 }, { Type: 'Audio', Index: 2, IsExternal: externalAudio }] }] });
+      }
+      assert.equal(url.pathname, '/emby/Videos/17/stream');
+      assert.deepEqual(Object.fromEntries(url.searchParams), { Static: 'true', MediaSourceId: 'edition_9', DeviceId: 'device', PlaySessionId: 'playing' });
+      assert.equal(req.headers.get('Range'), 'bytes=0-31');
+      mediaReads++;
+      if (mediaStatus === 302) return Response.redirect('https://other.example/movie', 302);
+      return mediaStatus === 206 ? new Response(new Uint8Array(32), { status: 206, headers: { 'Content-Range': 'bytes 0-31/64' } })
+        : new Response('private upstream error', { status: mediaStatus });
+    },
+  };
+  const mint = (args = selection, auth = headers, url = issuer) => worker.fetch(new Request(url, {
+    method: 'POST', headers: auth, body: JSON.stringify(args),
+  }), env);
+  const preflight = await worker.fetch(new Request(issuer, { method: 'OPTIONS', headers: { Origin: origin } }), env);
+  assert.equal(preflight.status, 204);
+  assert.match(preflight.headers.get('Access-Control-Allow-Headers') ?? '', /X-Emby-Token/i);
+  assert.equal((await mint(selection, { ...headers, Origin: 'https://other.example' })).status, 403);
+  assert.equal((await mint(selection, { ...headers, 'X-Emby-Token': '' })).status, 401);
+  assert.equal((await mint({ ...selection, itemId: '../Users' })).status, 400);
+  assert.equal((await mint({ ...selection, userId: 'another' })).status, 403);
+  assert.equal((await mint(selection, headers, 'https://other.example/emby/mediamanager-proxy/tickets')).status, 403);
+  env.ALLOWED_ORIGINS = '*';
+  assert.equal((await mint()).status, 403);
+  env.ALLOWED_ORIGINS = origin;
+  assert.equal(calls, 0);
+  assert.equal((await mint(selection, { ...headers, 'X-Emby-Token': 'revoked' })).status, 401);
+  userId = 'different';
+  assert.equal((await mint()).status, 403);
+  userId = 'viewer'; canPlay = false;
+  assert.equal((await mint()).status, 403);
+  canPlay = true; direct = false;
+  assert.equal((await mint()).status, 403);
+  direct = true;
+  externalAudio = true;
+  assert.equal((await mint()).status, 403);
+  externalAudio = false;
+  planLimited = true;
+  assert.equal((await mint()).status, 403);
+  assert.equal(mediaReads, 0);
+  planLimited = false;
+  const issued = await mint();
+  assert.equal(issued.status, 200);
+  assert.equal(issued.headers.get('Cache-Control'), 'private, no-store');
+  const { endpoint, expiresAtMs } = await issued.json();
+  assert.equal(expiresAtMs, 1300000);
+  const token = new URL(endpoint).searchParams.get('ticket');
+  assert.ok(token);
+  const claims = JSON.parse(new TextDecoder().decode(fromBase64Url(token.split('.')[0])));
+  assert.ok(claims.sh && claims.su && !claims.url);
+  const read = (range = 'bytes=0-31', from = origin) => worker.fetch(new Request(endpoint, { headers: { Origin: from, Range: range } }), env);
+  assert.equal((await read('bytes=0-31', 'https://other.example')).status, 403);
+  assert.equal((await read('bytes=0-')).status, 400);
+  assert.equal((await read('bytes=0-9000000')).status, 400);
+  assert.equal((await worker.fetch(new Request(endpoint), env)).status, 403);
+  assert.equal((await worker.fetch(new Request(endpoint, { headers: { Origin: origin } }), env)).status, 400);
+  assert.equal((await read()).status, 206);
+  mediaStatus = 302;
+  const redirected = await read();
+  assert.equal(redirected.status, 502);
+  assert.equal(redirected.headers.get('Location'), null);
+  mediaStatus = 401;
+  const revokedSession = await read();
+  assert.equal(revokedSession.status, 401);
+  assert.equal(await revokedSession.text(), '');
+  env.CLIENT_PROXY_PROFILES = JSON.stringify([{ ...profile, revision: 'approval-2' }]);
+  assert.equal((await read()).status, 403);
+  env.CLIENT_PROXY_PROFILES = '[]';
+  assert.equal((await mint()).status, 403);
+  assert.equal((await read()).status, 403);
+  env.CLIENT_PROXY_PROFILES = JSON.stringify([profile]);
+  now = expiresAtMs / 1000;
+  assert.equal((await read()).status, 401);
+  assert.equal(mediaReads, 3);
+});
+
 test('HMAC-SHA256 ticket signing, verification, tamper detection, and AES-256-GCM header sealing', async () => {
   const sealed = await sealUpstreamHeaders({
     Referer: 'https://cloud.example.com/drive',

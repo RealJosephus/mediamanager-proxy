@@ -2,6 +2,7 @@
 
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
+import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
 
 const EXPOSED_CORS_HEADERS = [
   'Content-Range',
@@ -99,6 +100,8 @@ function parseWindowBounds(raw) {
  * @typedef {Object} ProxyEnv
  * @property {string} PROXY_SIGNING_SECRET
  * @property {string} [PROXY_SEALING_SECRET]
+ * @property {string} [CLIENT_PROXY_PUBLIC_URL] Operator's public stream base URL.
+ * @property {string} [CLIENT_PROXY_PROFILES] JSON array of { source, userId, revision } grants.
  * @property {string} [ALLOWED_ORIGINS] Comma-separated allowed browser origins, or "*" (default).
  * @property {string | boolean} [ALLOW_PRIVATE_UPSTREAM] Set "true" only in trusted LAN self-hosted setups.
  * @property {typeof fetch} [upstreamFetch] Optional custom fetch implementation for testing.
@@ -194,6 +197,17 @@ export function createProxyFetchHandler() {
   return async function handleProxyRequest(request, env) {
     const url = new URL(request.url);
     const corsPreflight = buildCorsHeaders(request, env, undefined);
+    if (url.pathname.endsWith('/' + issuerSuffix)) {
+      if (!env.CLIENT_PROXY_PROFILES || !env.CLIENT_PROXY_PUBLIC_URL) return new Response(null, { status: 404 });
+      if (!corsPreflight || !profileOriginAllowed(env, request.headers.get('Origin'))) return new Response(null, { status: 403 });
+      corsPreflight.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
+      corsPreflight.set('Access-Control-Allow-Headers', 'Content-Type, X-Emby-Token');
+      if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsPreflight });
+      if (request.method !== 'POST') return new Response(null, { status: 405, headers: corsPreflight });
+      if (!env.PROXY_SIGNING_SECRET || env.PROXY_SIGNING_SECRET.length < 16) return new Response(null, { status: 503, headers: corsPreflight });
+      return issueProfileTicket(request, env, corsPreflight, source =>
+        allowedUpstream(source, env.ALLOW_PRIVATE_UPSTREAM === true || env.ALLOW_PRIVATE_UPSTREAM === 'true'));
+    }
 
     if (request.method === 'OPTIONS') {
       if (!corsPreflight) {
@@ -238,6 +252,9 @@ export function createProxyFetchHandler() {
     if (!corsHeaders) {
       return new Response('Origin rejected by proxy policy.', { status: 403 });
     }
+    if (ticket.profileGrant && !profileTicketAllowed(request, env, ticket)) {
+      return new Response(null, { status: 403, headers: corsHeaders });
+    }
 
     let upstreamUrl;
     try {
@@ -280,6 +297,16 @@ export function createProxyFetchHandler() {
 
     const clientRange = request.headers.get('Range');
     const clientIfRange = request.headers.get('If-Range');
+    let bounds = windowBounds;
+    if (ticket.profileGrant) {
+      // Bound the amount of data an individual read can consume after revocation.
+      const match = /^bytes=(\d+)-(\d+)$/u.exec(clientRange ?? '');
+      if (!bounds && match) bounds = { start: Number(match[1]), end: Number(match[2]) };
+      if (!bounds || !Number.isSafeInteger(bounds.start) || !Number.isSafeInteger(bounds.end)
+        || bounds.end < bounds.start || bounds.end - bounds.start >= 8 * 1024 * 1024
+        || windowBounds && (clientRange || !parseKeepTracksParam(url.searchParams.get('keepTracks') ?? request.headers.get('X-Stream-Strip-Tracks'))
+          || url.searchParams.get('strip') === '0')) return new Response(null, { status: 400, headers: corsHeaders });
+    }
     upstreamHeaders.set('Accept-Encoding', 'identity');
     if (windowBounds) {
       upstreamHeaders.set('Range', `bytes=${windowBounds.start}-${windowBounds.end}`);
@@ -299,7 +326,10 @@ export function createProxyFetchHandler() {
     const fetchImpl = env.upstreamFetch ?? fetch;
     let upstreamRes;
     try {
-      upstreamRes = await fetchUpstream(fetchImpl, upstreamUrl, request, upstreamHeaders, allowPrivate);
+      upstreamRes = ticket.profileGrant
+        ? await fetchImpl(upstreamUrl, { method: request.method, headers: upstreamHeaders, redirect: 'manual',
+          credentials: 'omit', cache: 'no-store', signal: request.signal })
+        : await fetchUpstream(fetchImpl, upstreamUrl, request, upstreamHeaders, allowPrivate);
     } catch {
       return new Response('Upstream media origin unreachable.', { status: 502, headers: corsHeaders });
     }
@@ -315,18 +345,26 @@ export function createProxyFetchHandler() {
     outHeaders.set('X-Stream-Strip-Mode', stripMode);
     const upstreamContentLength = upstreamRes.headers.get('Content-Length');
     const contentRange = upstreamRes.headers.get('Content-Range');
+    if (ticket.profileGrant && upstreamRes.status !== 206) {
+      await upstreamRes.body?.cancel();
+      return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
+    }
     if (upstreamRes.headers.has('Content-Encoding') && upstreamRes.headers.get('Content-Encoding') !== 'identity') {
       await upstreamRes.body?.cancel();
       return new Response('Upstream media must use identity encoding.', { status: 502, headers: corsHeaders });
     }
-    if (windowBounds && upstreamRes.ok) {
-      const { start, end } = windowBounds;
+    let rangeLength;
+    if (bounds && upstreamRes.ok) {
+      const { start, end } = bounds;
       const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(contentRange ?? '');
-      if (upstreamRes.status !== 206 || Number(actual?.[1]) !== start || Number(actual?.[2]) !== end
-        || actual?.[3] !== '*' && Number(actual?.[3]) <= end
-        || upstreamContentLength !== null && Number(upstreamContentLength) !== end - start + 1) {
+      const size = Number(actual?.[3]);
+      const last = !windowBounds && Number.isSafeInteger(size) ? Math.min(end, size - 1) : end;
+      const validSize = actual?.[3] === '*' ? !ticket.profileGrant : Number.isSafeInteger(size) && size > last;
+      rangeLength = last - start + 1;
+      if (upstreamRes.status !== 206 || Number(actual?.[1]) !== start || Number(actual?.[2]) !== last
+        || !validSize || rangeLength <= 0 || upstreamContentLength !== null && Number(upstreamContentLength) !== rangeLength) {
         await upstreamRes.body?.cancel();
-        return new Response('Upstream did not serve the requested Cluster window.', { status: 502, headers: corsHeaders });
+        return new Response('Upstream did not serve the requested byte window.', { status: 502, headers: corsHeaders });
       }
     }
     const keepTracks =
@@ -343,7 +381,19 @@ export function createProxyFetchHandler() {
       if (contentRange) outHeaders.set('Content-Range', contentRange);
       outHeaders.set('X-Stream-Stripped-Bytes', '0');
       if (request.method === 'HEAD') await upstreamRes.body?.cancel();
-      return new Response(request.method === 'HEAD' ? null : upstreamRes.body, {
+      let body = request.method === 'HEAD' ? null : upstreamRes.body;
+      if (body && ticket.profileGrant && rangeLength !== undefined) {
+        let remaining = rangeLength;
+        body = body.pipeThrough(new TransformStream({
+          transform(chunk, controller) {
+            remaining -= chunk.byteLength;
+            if (remaining < 0) throw Error('Oversized media range');
+            controller.enqueue(chunk);
+          },
+          flush() { if (remaining) throw Error('Incomplete media range'); },
+        }));
+      }
+      return new Response(body, {
         status: upstreamRes.status,
         headers: outHeaders,
       });

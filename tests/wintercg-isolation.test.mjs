@@ -12,7 +12,7 @@ const rootDir = fileURLToPath(new URL('..', import.meta.url));
 
 test('proxy core and Cloudflare Worker entry execute in a strict WinterCG sandbox without Node globals and support per-window dynamic track switching', async () => {
   // Verify zero Node-specific identifiers (`Buffer`, `process.`, `node:`) exist in WinterCG core modules
-  for (const rel of ['src/ebml-strip.mjs', 'src/crypto-ticket.mjs', 'src/proxy-handler.mjs', 'src/worker.mjs']) {
+  for (const rel of ['src/ebml-strip.mjs', 'src/crypto-ticket.mjs', 'src/profile-tickets.mjs', 'src/proxy-handler.mjs', 'src/worker.mjs']) {
     const code = await readFile(join(rootDir, rel), 'utf8');
     assert.equal(/\b(?:Buffer|process)\b|from\s+['"]node:/.test(code), false, `Node global leaked into WinterCG module ${rel}`);
   }

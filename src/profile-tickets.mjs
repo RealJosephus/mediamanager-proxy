@@ -1,0 +1,144 @@
+// @ts-check
+import { buildSignedProxyUrl } from './crypto-ticket.mjs';
+
+export const issuerSuffix = 'mediamanager-proxy/tickets';
+const ttlSeconds = 300;
+const identifier = /^[\w-]{1,128}$/u;
+/** @typedef {import('./proxy-handler.mjs').ProxyEnv} Env */
+/** @typedef {{ source: string, userId: string, revision: string }} Profile */
+
+/** HTTPS in production; HTTP loopback also supports a local installation. @param {unknown} value */
+function baseUrl(value) {
+  if (typeof value !== 'string') throw Error();
+  const url = new URL(value);
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+    || url.username || url.password || url.search || url.hash) throw Error();
+  return url.href.replace(/\/*$/, '/');
+}
+
+/** Read the current operator configuration for issuance AND redemption. @param {Env} env */
+function configuration(env) {
+  const stream = new URL('stream', baseUrl(env.CLIENT_PROXY_PUBLIC_URL));
+  const rows = JSON.parse(env.CLIENT_PROXY_PROFILES ?? '[]');
+  if (!Array.isArray(rows)) throw Error();
+  /** @type {Profile[]} */
+  const profiles = rows.map(row => {
+    if (typeof row?.userId !== 'string' || !identifier.test(row.userId) || /^0+$/u.test(row.userId.replaceAll('-', ''))
+      || typeof row.revision !== 'string' || !identifier.test(row.revision)) throw Error();
+    return { source: baseUrl(row.source), userId: row.userId, revision: row.revision };
+  });
+  return { stream, profiles };
+}
+
+/** @param {Profile} profile */
+function grant(profile) {
+  return JSON.stringify([profile.source, profile.userId, profile.revision]);
+}
+
+/** @param {Env} env @param {string | null | undefined} origin */
+export function profileOriginAllowed(env, origin) {
+  if (!origin || origin === 'null' || origin === '*') return false;
+  return (env.ALLOWED_ORIGINS ?? '').split(',').some(entry => entry.trim() === origin);
+}
+
+/** @param {Request} request @param {Env} env @param {import('./crypto-ticket.mjs').ProxyTicketPayload} ticket */
+export function profileTicketAllowed(request, env, ticket) {
+  try {
+    const url = new URL(request.url);
+    const { stream, profiles } = configuration(env);
+    // Same-origin browser GETs can omit Origin. Cross-origin window reads use CORS.
+    if ((request.headers.get('Origin') ?? stream.origin) !== ticket.origin) return false;
+    return url.host === stream.host && url.pathname === stream.pathname && profileOriginAllowed(env, ticket.origin)
+      && profiles.some(profile => grant(profile) === ticket.profileGrant && ticket.url.startsWith(profile.source));
+  } catch { return false; }
+}
+
+/** @param {Request} request */
+async function readSelection(request) {
+  if (!request.headers.get('Content-Type')?.match(/^application\/json(?:;|$)/i)) throw Error();
+  const reader = request.body?.getReader();
+  if (!reader) throw Error();
+  const decoder = new TextDecoder();
+  let bytes = 0, json = '';
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > 8192) throw Error();
+      json += decoder.decode(value, { stream: true });
+    }
+  } finally { await reader.cancel(); reader.releaseLock(); }
+  const data = JSON.parse(json + decoder.decode());
+  for (const id of [data.userId, data.itemId, data.mediaSourceId, data.playSessionId, data.deviceId]) {
+    if (typeof id !== 'string' || !identifier.test(id)) throw Error();
+  }
+  const { Container, VideoCodec, AudioCodec } = data.directPlayProfile;
+  if (![Container, VideoCodec, AudioCodec].every(s => typeof s === 'string' && /^[\w,.-]{1,512}$/u.test(s))
+    || !Number.isSafeInteger(data.audioStreamIndex) || data.audioStreamIndex < 0) throw Error();
+  return { userId: String(data.userId), itemId: String(data.itemId), mediaSourceId: String(data.mediaSourceId),
+    playSessionId: String(data.playSessionId), deviceId: String(data.deviceId), audioStreamIndex: Number(data.audioStreamIndex),
+    directPlayProfile: { Type: 'Video', Container, VideoCodec, AudioCodec } };
+}
+
+/** @param {Request} request @param {Env} env @param {Headers} headers @param {(url: URL) => boolean} allowedSource */
+export async function issueProfileTicket(request, env, headers, allowedSource) {
+  const reject = (/** @type {number} */ status) => new Response(null, { status, headers });
+  const origin = request.headers.get('Origin');
+  headers.set('Cache-Control', 'private, no-store');
+  if (!origin || !profileOriginAllowed(env, origin)) return reject(403);
+  const token = request.headers.get('X-Emby-Token');
+  if (!token || !/^[\w.-]{1,2048}$/u.test(token)) return reject(401);
+  let config;
+  try { config = configuration(env); } catch { return reject(503); }
+  let selected;
+  try { selected = await readSelection(request); } catch { return reject(400); }
+  const url = new URL(request.url);
+  // Match a configured virtual host and mount. Never select an upstream URL from a body or forwarded header.
+  const profile = config.profiles.find(row => {
+    const issuer = new URL(issuerSuffix, row.source);
+    return row.userId === selected.userId && issuer.host === url.host && issuer.pathname === url.pathname;
+  });
+  if (!profile || !allowedSource(new URL(profile.source))) return reject(403);
+  const fetchImpl = env.upstreamFetch ?? fetch;
+  const auth = {
+    Authorization: `MediaBrowser Client="MediaManager Proxy", DeviceId="${selected.deviceId}", Token="${token}"`,
+    'X-Emby-Token': token,
+  };
+  const options = { headers: auth, redirect: /** @type {const} */ ('manual'), credentials: /** @type {const} */ ('omit'),
+    signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]) };
+  try {
+    const me = await fetchImpl(new URL('Users/Me', profile.source), options);
+    if (!me.ok) { await me.body?.cancel(); return reject(me.status === 401 ? 401 : 403); }
+    const user = await me.json();
+    if (user.Id !== profile.userId || user.Policy?.IsDisabled || user.Policy?.EnableMediaPlayback !== true
+      || user.Policy.EnableRemoteAccess === false) return reject(403);
+    // Check this edition from the proxy egress with the player's actual direct-play profile.
+    // Request a playback decision so account and subscription limits apply. Keep tuners and transcodes closed.
+    const info = new URL('Items/' + selected.itemId + '/PlaybackInfo', profile.source);
+    info.search = new URLSearchParams({ UserId: profile.userId, MediaSourceId: selected.mediaSourceId,
+      IsPlayback: 'true', AutoOpenLiveStream: 'false', EnableDirectPlay: 'true', EnableDirectStream: 'false',
+      EnableTranscoding: 'false', AudioStreamIndex: String(selected.audioStreamIndex) }).toString();
+    const permission = await fetchImpl(info, { ...options, method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [selected.directPlayProfile] } }) });
+    if (!permission.ok) { await permission.body?.cancel(); return reject(permission.status === 401 ? 401 : 403); }
+    const result = await permission.json();
+    const source = result.MediaSources?.find((/** @type {{ Id?: string }} */ row) => row.Id === selected.mediaSourceId);
+    /** @type {{Type?: string, Index?: number, IsEncrypted?: boolean, IsExternal?: boolean}[]} */
+    const streams = Array.isArray(source?.MediaStreams) ? source.MediaStreams : [];
+    const audio = streams.filter(s => s.Type === 'Audio' && !s.IsExternal && Number.isSafeInteger(s.Index));
+    if (result.ErrorCode || source?.SupportsDirectPlay !== true || source.RequiresOpening || source.IsInfiniteStream
+      || source.IsEncrypted || source.DrmInfos?.length || !/^(?:mkv|matroska)$/i.test(source.Container)
+      || streams.some(s => s.IsEncrypted) || !streams.some(s => s.Type === 'Video' && !s.IsExternal)
+      || audio.length < 2 || !audio.some(s => s.Index === selected.audioStreamIndex)) return reject(403);
+
+    const media = new URL('Videos/' + selected.itemId + '/stream', profile.source);
+    media.search = new URLSearchParams({ Static: 'true', MediaSourceId: selected.mediaSourceId,
+      DeviceId: selected.deviceId, PlaySessionId: selected.playSessionId }).toString();
+    const now = env.nowEpochSeconds?.() ?? Math.floor(Date.now() / 1000);
+    const endpoint = await buildSignedProxyUrl({ proxyBaseUrl: new URL('.', config.stream).href, upstreamUrl: media.href,
+      upstreamHeaders: auth, profileGrant: grant(profile), mode: 'client-proxy', origin, nowEpochSeconds: now, ttlSeconds,
+      signingSecret: env.PROXY_SIGNING_SECRET, sealingSecret: env.PROXY_SEALING_SECRET });
+    return Response.json({ endpoint, expiresAtMs: (now + ttlSeconds) * 1000 }, { headers });
+  } catch { return reject(502); }
+}

@@ -21,6 +21,8 @@ export function createNodeProxyServer(options = {}) {
   const resolveEnv = () => options.env ?? {
     PROXY_SIGNING_SECRET: process.env.PROXY_SIGNING_SECRET ?? '',
     PROXY_SEALING_SECRET: process.env.PROXY_SEALING_SECRET,
+    CLIENT_PROXY_PUBLIC_URL: process.env.CLIENT_PROXY_PUBLIC_URL,
+    CLIENT_PROXY_PROFILES: process.env.CLIENT_PROXY_PROFILES,
     ALLOWED_ORIGINS: process.env.ALLOWED_ORIGINS ?? '*',
     ALLOW_PRIVATE_UPSTREAM: process.env.ALLOW_PRIVATE_UPSTREAM ?? 'false',
   };
@@ -44,11 +46,13 @@ export function createNodeProxyServer(options = {}) {
         }
       }
 
-      const webReq = new Request(url.href, {
+      const init = {
         method: req.method ?? 'GET',
         headers,
         signal: abort.signal,
-      });
+        ...(req.method === 'POST' ? { body: /** @type {ReadableStream<Uint8Array>} */ (Readable.toWeb(req)), duplex: 'half' } : {}),
+      };
+      const webReq = new Request(url.href, init);
 
       const webRes = await handler(webReq, resolveEnv());
       res.statusCode = webRes.status;

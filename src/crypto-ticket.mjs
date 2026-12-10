@@ -136,6 +136,7 @@ export async function unsealUpstreamHeaders(sealedBlob, sealingSecret) {
  * @property {string} url Upstream HTTP(S) media URL.
  * @property {number} exp Unix epoch timestamp in seconds when the ticket expires.
  * @property {string} [sealedUrl] Optional encrypted upstream URL for private query credentials.
+ * @property {string} [profileGrant] Current operator grant, recovered only from the sealed URL.
  * @property {string} [sealedHeaders] Optional AES-256-GCM sealed anti-hotlink headers.
  * @property {number[]} [keepTracks] Optional 1-based Matroska track numbers to retain.
  * @property {'server-proxy' | 'redirect-proxy' | 'client-proxy'} [mode] Telemetry mode header value.
@@ -199,11 +200,13 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
   if (!Number.isSafeInteger(decoded.exp) || decoded.exp <= nowEpochSeconds) {
     throw new Error('Expired proxy ticket.');
   }
-  const url = typeof decoded.su === 'string' ? (await unsealUpstreamHeaders(decoded.su, sealingSecret)).url : decoded.url;
+  const sealed = typeof decoded.su === 'string' ? await unsealUpstreamHeaders(decoded.su, sealingSecret) : undefined;
+  const url = sealed ? sealed.url : decoded.url;
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('Invalid ticket upstream URL.');
   return {
     url,
     exp: decoded.exp,
+    profileGrant: sealed?.profileGrant,
     sealedHeaders: typeof decoded.sh === 'string' ? decoded.sh : undefined,
     keepTracks: Array.isArray(decoded.kt) ? decoded.kt.filter((/** @type {unknown} */ n) => typeof n === 'number' && Number.isInteger(n) && n > 0) : undefined,
     mode: decoded.m === 'server-proxy' || decoded.m === 'redirect-proxy' || decoded.m === 'client-proxy' ? decoded.m : undefined,
@@ -221,6 +224,7 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
  *   sealingSecret?: string,
  *   upstreamHeaders?: Record<string, string>,
  *   sealUpstreamUrl?: boolean,
+ *   profileGrant?: string,
  *   keepTracks?: number[],
  *   ttlSeconds?: number,
  *   nowEpochSeconds?: number,
@@ -242,7 +246,9 @@ export async function buildSignedProxyUrl(input) {
     url: input.upstreamUrl,
     exp: now + ttl,
     sealedHeaders,
-    sealedUrl: input.sealUpstreamUrl ? await sealUpstreamHeaders({ url: input.upstreamUrl }, sealSecret) : undefined,
+    sealedUrl: input.sealUpstreamUrl || input.profileGrant ? await sealUpstreamHeaders({
+      url: input.upstreamUrl, ...(input.profileGrant ? { profileGrant: input.profileGrant } : {}),
+    }, sealSecret) : undefined,
     keepTracks: input.keepTracks,
     mode: input.mode ?? 'redirect-proxy',
     origin: input.origin,

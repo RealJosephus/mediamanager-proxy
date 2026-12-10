@@ -74,6 +74,17 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
     assert.ok(sourceBytes.byteLength > 200_000, 'Expected bulky multi-track Matroska fixture');
 
     const originServer = createServer((req, res) => {
+      if (req.url?.startsWith('/api/')) {
+        if (req.headers['x-emby-token'] !== 'viewer-session') { res.writeHead(401).end(); return; }
+        if (req.url === '/api/Users/Me') {
+          res.end(JSON.stringify({ Id: 'viewer', Policy: { EnableMediaPlayback: true } })); return;
+        }
+        if (req.url.startsWith('/api/Items/movie/PlaybackInfo?')) {
+          res.end(JSON.stringify({ MediaSources: [{ Id: 'edition', Container: 'mkv', SupportsDirectPlay: true,
+            MediaStreams: [{ Type: 'Video', Index: 0 }, { Type: 'Audio', Index: 1 }, { Type: 'Audio', Index: 2 }, { Type: 'Subtitle', Index: 3 }] }] })); return;
+        }
+        if (!req.url.startsWith('/api/Videos/movie/stream?')) { res.writeHead(404).end(); return; }
+      }
       const range = req.headers.range;
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', 'video/x-matroska');
@@ -116,6 +127,8 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
 
       const upstreamUrl = `http://127.0.0.1:${originAddr.port}/movie.mkv`;
       const proxyBaseUrl = `http://127.0.0.1:${proxyAddr.port}`;
+      const source = new URL('/api/', upstreamUrl).href;
+      const playerOrigin = 'https://player.example';
 
       // Keep Track 1 (video), Track 2 (480Hz FLAC), Track 4 (SRT subtitles); strip Track 3 (6ch PCM 24-bit)!
       const signedUrl = await buildSignedProxyUrl({
@@ -138,12 +151,14 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         `Expected >50% bandwidth savings from stripping 6ch PCM track, got ${(savedRatio * 100).toFixed(1)}%`,
       );
 
-      const modules = await Promise.all(['worker.mjs', 'proxy-handler.mjs', 'crypto-ticket.mjs', 'ebml-strip.mjs'].map(async name =>
+      const modules = await Promise.all(['worker.mjs', 'proxy-handler.mjs', 'profile-tickets.mjs', 'crypto-ticket.mjs', 'ebml-strip.mjs'].map(async name =>
         [name, { type: /** @type {const} */ ('esm'), contents: await readFile(new URL('../src/' + name, import.meta.url), 'utf8') }]));
       edge = new Miniflare({ cf: false, workers: [{ config: {
         name: 'mediamanager-proxy', compatibilityDate: '2026-10-01',
         manifest: { mainModule: 'worker.mjs', modules: Object.fromEntries(modules) },
-        env: { PROXY_SIGNING_SECRET: { type: 'text', value: secret }, ALLOW_PRIVATE_UPSTREAM: { type: 'text', value: 'true' } },
+        env: { PROXY_SIGNING_SECRET: { type: 'text', value: secret }, ALLOW_PRIVATE_UPSTREAM: { type: 'text', value: 'true' },
+          ALLOWED_ORIGINS: { type: 'text', value: playerOrigin }, CLIENT_PROXY_PUBLIC_URL: { type: 'text', value: proxyBaseUrl },
+          CLIENT_PROXY_PROFILES: { type: 'text', value: JSON.stringify([{ source, userId: 'viewer', revision: 'approval' }]) } },
       } }] });
       const edgeResponse = await edge.dispatchFetch(signedUrl);
       assert.equal(edgeResponse.status, 200);
@@ -202,6 +217,13 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       // Verify stitched Cues-aligned Cluster windows with dynamic audio-track switching mid-playback!
       const windows = findClusterWindows(sourceBytes);
       assert.ok(windows.length >= 2, 'Expected multiple Clusters in fixture');
+      const issued = await edge.dispatchFetch(source + 'mediamanager-proxy/tickets', {
+        method: 'POST', headers: { Origin: playerOrigin, 'Content-Type': 'application/json', 'X-Emby-Token': 'viewer-session' },
+        body: JSON.stringify({ itemId: 'movie', mediaSourceId: 'edition', userId: 'viewer', audioStreamIndex: 1,
+          playSessionId: 'playing', deviceId: 'test-device', directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac,pcm_s24le' } }),
+      });
+      assert.equal(issued.status, 200);
+      const { endpoint } = /** @type {{endpoint: string}} */ (await issued.json());
       /** @param {number} start @param {number} end */
       async function fetchRaw(start, end) {
         const reply = await fetch(signedUrl, { headers: { Range: `bytes=${start}-${end - 1}` } });
@@ -220,9 +242,13 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         assert.equal(reply.headers.get('X-Stream-Window-Range'), `bytes ${start}-${end - 1}/${sourceBytes.byteLength}`);
         const part = new Uint8Array(await reply.arrayBuffer());
         assert.deepEqual([...part.subarray(0, 12)], [0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        const delegated = new URL(endpoint);
+        delegated.searchParams.set('window', `${start}-${end - 1}`);
+        delegated.searchParams.set('keepTracks', index ? '1,3,4' : '1,2,4');
         /** @type {Awaited<ReturnType<Miniflare['dispatchFetch']>>} */
-        const edgeWindow = await edge.dispatchFetch(window.href, request);
+        const edgeWindow = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
         assert.equal(edgeWindow.status, 200);
+        assert.equal(edgeWindow.headers.get('X-Stream-Strip-Mode'), 'client-proxy');
         assert.deepEqual(new Uint8Array(await edgeWindow.arrayBuffer()), part);
         parts.push(part);
         next = end;

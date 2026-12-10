@@ -56,6 +56,7 @@ jobs:
           jq -er --arg sha "$GITHUB_SHA" '.source.revision == $sha' "$work/package/build-manifest.json"
           jq -r '.files[] | "\(.sha256)  \(.file)"' "$work/package/build-manifest.json" | (cd "$work/package" && sha256sum -c -)
           cmp "$work/package/package-lock.json" "$work/source/package-lock.json"
+          cmp "$work/package/README.md" "$work/source/README.md"
           cmp "$work/package/THIRD-PARTY-NOTICES.txt" dist/THIRD-PARTY-NOTICES.txt
           cp -r "$work/source/tests" "$work/package/tests"
           ln -s "$GITHUB_WORKSPACE/node_modules" "$work/package/node_modules"

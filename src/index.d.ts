@@ -35,6 +35,7 @@ export interface ProxyTicketPayload {
   url: string;
   exp: number;
   sealedUrl?: string;
+  profileGrant?: string;
   sealedHeaders?: string;
   keepTracks?: number[];
   mode?: StreamStripTelemetryMode;
@@ -59,6 +60,7 @@ export declare function buildSignedProxyUrl(input: {
   sealingSecret?: string;
   upstreamHeaders?: Record<string, string>;
   sealUpstreamUrl?: boolean;
+  profileGrant?: string;
   keepTracks?: number[];
   ttlSeconds?: number;
   nowEpochSeconds?: number;
@@ -69,6 +71,8 @@ export declare function buildSignedProxyUrl(input: {
 export interface ProxyEnv {
   PROXY_SIGNING_SECRET: string;
   PROXY_SEALING_SECRET?: string;
+  CLIENT_PROXY_PUBLIC_URL?: string;
+  CLIENT_PROXY_PROFILES?: string;
   ALLOWED_ORIGINS?: string;
   ALLOW_PRIVATE_UPSTREAM?: string | boolean;
   upstreamFetch?: typeof fetch;
