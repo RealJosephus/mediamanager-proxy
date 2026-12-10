@@ -148,6 +148,12 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       const edgeResponse = await edge.dispatchFetch(signedUrl);
       assert.equal(edgeResponse.status, 200);
       assert.deepEqual(new Uint8Array(await edgeResponse.arrayBuffer()), strippedBytes);
+      const edgeHead = await edge.dispatchFetch(signedUrl, { method: 'HEAD' });
+      assert.equal(edgeHead.status, edgeResponse.status);
+      assert.equal(edgeHead.headers.get('X-Stream-Raw-Bytes'), String(sourceBytes.byteLength));
+      assert.equal(edgeHead.headers.get('ETag'), null);
+      assert.notEqual(edgeHead.headers.get('Content-Length'), String(sourceBytes.byteLength));
+      assert.equal((await edgeHead.arrayBuffer()).byteLength, 0);
       const edgeRange = await edge.dispatchFetch(signedUrl, { headers: { Range: 'bytes=0-63' } });
       assert.equal(edgeRange.status, 206);
       assert.equal(edgeRange.headers.get('Content-Range'), `bytes 0-63/${sourceBytes.byteLength}`);

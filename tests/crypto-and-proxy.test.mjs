@@ -197,6 +197,18 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(upstreamCalls[0].headers.get('Host'), null);
   assert.equal(upstreamCalls[0].headers.get('Range'), `bytes=0-${clusterBytes.byteLength - 1}`);
 
+  for (const target of [signedUrl, winUrl.href]) {
+    const head = await worker.fetch(new Request(target, { method: 'HEAD' }), env);
+    assert.equal(head.status, 200);
+    assert.equal(head.body, null);
+    assert.equal(head.headers.get('X-Stream-Raw-Bytes'), String(clusterBytes.byteLength));
+    assert.equal(head.headers.get('X-Stream-Keep-Tracks'), '1');
+    for (const name of ['Content-Length', 'Content-Range', 'ETag', 'Last-Modified', 'Accept-Ranges']) {
+      assert.equal(head.headers.has(name), false, name);
+    }
+    assert.equal(upstreamCalls.at(-1)?.method, 'HEAD');
+  }
+
   // An ordinary Range request keeps the original offsets even with signed track selections.
   const rangeRes = await worker.fetch(new Request(signedUrl, {
     headers: { Range: 'bytes=0-9', Origin: 'https://app.mediamanager.dev' },

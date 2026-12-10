@@ -330,9 +330,8 @@ export function createProxyFetchHandler() {
       }
     }
     const keepTracks =
-      request.method === 'GET'
-      && upstreamRes.ok
-      && upstreamRes.body
+      upstreamRes.ok
+      && (request.method === 'HEAD' || upstreamRes.body)
       && (windowBounds || !clientRange && upstreamRes.status === 200)
       && effectiveKeepTracks
       && effectiveKeepTracks.length > 0
@@ -350,7 +349,7 @@ export function createProxyFetchHandler() {
       });
     }
 
-    // Streaming zero-copy EBML Cluster track stripping!
+    // Raw byte offsets and validators describe the upstream representation only.
     outHeaders.delete('Accept-Ranges');
     outHeaders.delete('ETag');
     outHeaders.delete('Last-Modified');
@@ -363,6 +362,10 @@ export function createProxyFetchHandler() {
     outHeaders.set('X-Stream-Keep-Tracks', keepTracks.join(','));
     if (!outHeaders.has('Content-Type')) {
       outHeaders.set('Content-Type', 'video/x-matroska');
+    }
+    if (request.method === 'HEAD') {
+      await upstreamRes.body?.cancel();
+      return new Response(null, { status: 200, headers: outHeaders });
     }
 
     const { stream } = createMatroskaStripStream({ keepTracks,
