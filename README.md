@@ -9,11 +9,12 @@ The media-server operator mounts the ticket issuer at the media API origin. The 
 1. Set a random server-side `PROXY_SIGNING_SECRET` and `PROXY_SEALING_SECRET` on the issuer and stream service. For example, generate each value with `openssl rand -hex 32`.
 2. Set `CLIENT_PROXY_PUBLIC_URL` to the public stream base, for example `https://edge.example.net/movies/`. Route `/movies/stream` to this proxy, preserving the public Host, path and query.
 3. Set `ALLOWED_ORIGINS` to the exact Web player origin, for example `https://watch.example.net`. Separate additional trusted player origins with commas. Profile issuance requires an explicit matching origin.
-4. Set `CLIENT_PROXY_PROFILES` to a JSON array of operator approvals. Each `source` is the canonical media **API root**, including any reverse-proxy prefix and Emby's `/emby/`. Use the source account ID returned for the signed-in user and a fresh revision for each approval.
+4. Set `CLIENT_PROXY_PROFILES` to a JSON array of operator approvals. Each `source` is the canonical media **API root**, including any reverse-proxy prefix and Emby's `/emby/`. Use the source account ID returned for the signed-in user and a fresh revision for each approval. Set `"kind": "emby"` for Emby accounts. Existing Jellyfin entries can omit `kind`.
 
    ```json
    [
-     { "source": "https://library.example.net/jellyfin/", "userId": "0123456789abcdef0123456789abcdef", "revision": "approval-2026-01" }
+     { "source": "https://library.example.net/jellyfin/", "userId": "0123456789abcdef0123456789abcdef", "revision": "approval-2026-01" },
+     { "source": "https://emby.example.net/emby/", "userId": "abcdef0123456789abcdef0123456789", "revision": "approval-2026-02", "kind": "emby" }
    ]
    ```
 
@@ -29,7 +30,7 @@ The media-server operator mounts the ticket issuer at the media API origin. The 
    Use HTTPS on public routes. HTTP loopback is supported for local installs. Enable `ALLOW_PRIVATE_UPSTREAM=true` for explicitly trusted LAN installations that require private upstreams. Scope access logs on the stream route to the path so they omit bearer ticket queries. The issuer, stream service and media API should be excluded from shared response caching.
 6. In the client connection form select **Use an operator-approved MKV proxy for Web playback on this account** and enter the stream base from step 2. For an existing slot, open **Sources → Web MKV proxy** under that account. **Turn off proxy** withdraws consent for subsequent reads. A new connection starts with the switch off.
 
-Apply the media API's ingress restrictions to the issuer location. The issuer accepts the account's existing session token on the source-origin POST. It checks `Users/Me`, playback permission, remote access policy, and direct playback of the selected edition using the player's actual codec profile. It constructs the static media route itself. The stream service checks the signed ticket, current profile approval and browser origin on every request, then uses the sealed source token on the approved media route. Authenticated requests and window fetches reject redirects.
+Apply the media API's ingress restrictions to the issuer location. The issuer accepts the account's existing session token on the source-origin POST. Jellyfin identifies the account through `Users/Me`. Emby identifies it through an issuer-owned device session, then supplies its policy through `Users/{Id}`. The issuer checks playback permission, remote access policy, and direct playback of the selected edition using the player's actual codec profile. It constructs the static media route itself. The stream service checks the signed ticket, current profile approval and browser origin on every request, then uses the sealed source token on the approved media route. Authenticated requests and window fetches reject redirects.
 
 Tickets last five minutes. During playback the player can renew the current stream through its owning slot. To revoke an operator approval, remove its row on **every serving instance** and reload the configuration. Use a new revision if the same profile is later approved again. Removing or rotating the row rejects already issued tickets on their next read. Revoking the source login also revokes access at the media API. An in-flight bounded read can finish.
 

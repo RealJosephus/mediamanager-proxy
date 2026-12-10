@@ -1,11 +1,11 @@
 // @ts-check
-import { buildSignedProxyUrl } from './crypto-ticket.mjs';
+import { buildSignedProxyUrl, profileSessionDeviceId } from './crypto-ticket.mjs';
 
 export const issuerSuffix = 'mediamanager-proxy/tickets';
 const ttlSeconds = 300;
 const identifier = /^[\w-]{1,128}$/u;
 /** @typedef {import('./proxy-handler.mjs').ProxyEnv} Env */
-/** @typedef {{ source: string, userId: string, revision: string }} Profile */
+/** @typedef {{ source: string, userId: string, revision: string, kind?: 'jellyfin' | 'emby' }} Profile */
 
 /** HTTPS in production; HTTP loopback also supports a local installation. @param {unknown} value */
 function baseUrl(value) {
@@ -24,15 +24,18 @@ function configuration(env) {
   /** @type {Profile[]} */
   const profiles = rows.map(row => {
     if (typeof row?.userId !== 'string' || !identifier.test(row.userId) || /^0+$/u.test(row.userId.replaceAll('-', ''))
-      || typeof row.revision !== 'string' || !identifier.test(row.revision)) throw Error();
-    return { source: baseUrl(row.source), userId: row.userId, revision: row.revision };
+      || typeof row.revision !== 'string' || !identifier.test(row.revision)
+      || (row.kind !== undefined && row.kind !== 'jellyfin' && row.kind !== 'emby')) throw Error();
+    return { source: baseUrl(row.source), userId: row.userId, revision: row.revision, kind: row.kind };
   });
   return { stream, profiles };
 }
 
 /** @param {Profile} profile */
 function grant(profile) {
-  return JSON.stringify([profile.source, profile.userId, profile.revision]);
+  const claims = [profile.source, profile.userId, profile.revision];
+  if (profile.kind === 'emby') claims.push(profile.kind);
+  return JSON.stringify(claims);
 }
 
 /** @param {Env} env @param {string | null | undefined} origin */
@@ -108,7 +111,24 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
   const options = { headers: auth, redirect: /** @type {const} */ ('manual'), credentials: /** @type {const} */ ('omit'),
     signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]) };
   try {
-    const me = await fetchImpl(new URL('Users/Me', profile.source), options);
+    let userPath = 'Users/Me';
+    if (profile.kind === 'emby') {
+      // Emby identifies the authenticated account on its session record. Look up an
+      // issuer-owned device derived from this token instead of trusting a client device ID.
+      const device = await profileSessionDeviceId(profile.source, token, env.PROXY_SIGNING_SECRET);
+      const sessionsUrl = new URL('Sessions', profile.source);
+      sessionsUrl.searchParams.set('DeviceId', device);
+      const sessions = await fetchImpl(sessionsUrl, { ...options, headers: {
+        'X-Emby-Token': token,
+        'X-Emby-Authorization': `MediaBrowser Client="MediaManager Proxy", Device="MediaManager Proxy", DeviceId="${device}", Version="1"`,
+      } });
+      if (!sessions.ok) { await sessions.body?.cancel(); return reject(sessions.status === 401 ? 401 : 403); }
+      const rows = await sessions.json();
+      if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.DeviceId !== device
+        || rows[0]?.Client !== 'MediaManager Proxy' || rows[0]?.UserId !== profile.userId) return reject(403);
+      userPath = 'Users/' + profile.userId;
+    }
+    const me = await fetchImpl(new URL(userPath, profile.source), options);
     if (!me.ok) { await me.body?.cancel(); return reject(me.status === 401 ? 401 : 403); }
     const user = await me.json();
     if (user.Id !== profile.userId || user.Policy?.IsDisabled || user.Policy?.EnableMediaPlayback !== true

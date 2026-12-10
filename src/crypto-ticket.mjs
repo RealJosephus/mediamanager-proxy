@@ -60,6 +60,19 @@ function importHmacKey(secret) {
 }
 
 /**
+ * Keep the issuer's Emby identity session stable and separate from client-chosen device IDs.
+ * @param {string} source
+ * @param {string} token
+ * @param {string} secret
+ */
+export async function profileSessionDeviceId(source, token, secret) {
+  const key = await importHmacKey(secret);
+  const input = encoder.encode(JSON.stringify(['emby-profile-session-v1', source, token]));
+  const signature = new Uint8Array(await crypto.subtle.sign('HMAC', key, input));
+  return toBase64Url(signature.subarray(0, 16));
+}
+
+/**
  * Derive a 256-bit AES-GCM key from an arbitrary sealing secret via SHA-256.
  * @param {string} secret
  * @returns {Promise<CryptoKey>}

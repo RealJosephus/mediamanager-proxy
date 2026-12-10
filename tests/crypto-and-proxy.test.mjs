@@ -27,6 +27,7 @@ test('profile issuer checks current source permissions and binds finite reads to
   const headers = { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'user-session' };
   let now = 1000, mediaReads = 0, calls = 0, direct = true, canPlay = true, userId = profile.userId, mediaStatus = 206;
   let externalAudio = false, planLimited = false;
+  const identityDevices = new Map();
   /** @type {import('../src/proxy-handler.mjs').ProxyEnv} */
   const env = {
     PROXY_SIGNING_SECRET: SIGN_SECRET, PROXY_SEALING_SECRET: SEAL_SECRET,
@@ -38,11 +39,21 @@ test('profile issuer checks current source permissions and binds finite reads to
       assert.equal(new URL(req.url).origin, new URL(source).origin);
       assert.equal(req.headers.get('Cookie'), null);
       calls++;
+      const url = new URL(req.url);
+      if (url.pathname === '/emby/Sessions') {
+        const device = url.searchParams.get('DeviceId');
+        const token = req.headers.get('X-Emby-Token');
+        assert.ok(device && token && device !== selection.deviceId);
+        assert.ok(req.headers.get('X-Emby-Authorization')?.includes('DeviceId="' + device + '"'));
+        if (identityDevices.has(token)) assert.equal(device, identityDevices.get(token));
+        identityDevices.set(token, device);
+        return Response.json([{ Client: 'MediaManager Proxy', DeviceId: device, UserId: token === 'user-session' ? userId : 'different' }]);
+      }
       if (req.headers.get('Authorization') !== 'MediaBrowser Client="MediaManager Proxy", DeviceId="device", Token="user-session"') {
         return new Response(null, { status: 401 });
       }
-      if (req.url === source + 'Users/Me') return Response.json({ Id: userId, Policy: { EnableMediaPlayback: canPlay } });
-      const url = new URL(req.url);
+      if (req.url === source + 'Users/Me' || req.url === source + 'Users/viewer')
+        return Response.json({ Id: userId, Policy: { EnableMediaPlayback: canPlay } });
       if (url.pathname === '/emby/Items/17/PlaybackInfo') {
         assert.equal(url.searchParams.get('IsPlayback'), 'true');
         if (planLimited) return Response.json({ ErrorCode: 'PlanLimitExceeded', MediaSources: [] });
@@ -124,6 +135,14 @@ test('profile issuer checks current source permissions and binds finite reads to
   now = expiresAtMs / 1000;
   assert.equal((await read()).status, 401);
   assert.equal(mediaReads, 3);
+
+  env.CLIENT_PROXY_PROFILES = JSON.stringify([{ ...profile, kind: 'emby' }]);
+  assert.equal((await mint()).status, 200);
+  assert.equal((await mint()).status, 200);
+  assert.equal((await mint(selection, { ...headers, 'X-Emby-Token': 'other-user-session' })).status, 403);
+  assert.notEqual(identityDevices.get('user-session'), identityDevices.get('other-user-session'));
+  canPlay = false;
+  assert.equal((await mint()).status, 403);
 });
 
 test('HMAC-SHA256 ticket signing, verification, tamper detection, and AES-256-GCM header sealing', async () => {
