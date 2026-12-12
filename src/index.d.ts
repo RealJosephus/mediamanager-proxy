@@ -9,7 +9,8 @@ export interface MatroskaStripStats {
 }
 
 export declare class MatroskaClusterStripper {
-  constructor(keepTracks: Iterable<number>);
+  constructor(keepTracks: Iterable<number>, sparseLength?: number);
+  finish(): void;
   stats(): MatroskaStripStats;
   push(chunk: Uint8Array, emit: (slice: Uint8Array) => void): void;
 }
@@ -19,6 +20,7 @@ export declare function concatUint8Arrays(parts: readonly Uint8Array[], totalLen
 export declare function createMatroskaStripStream(options: {
   keepTracks: Iterable<number>;
   windowLength?: number;
+  preserveOffsets?: boolean;
   onStats?: (stats: MatroskaStripStats) => void;
 }): {
   stream: TransformStream<Uint8Array, Uint8Array>;
@@ -27,6 +29,7 @@ export declare function createMatroskaStripStream(options: {
 export declare function stripMatroskaClusterBuffer(
   input: Uint8Array,
   keepTracks: Iterable<number>,
+  options?: { preserveOffsets?: boolean },
 ): { output: Uint8Array; stats: MatroskaStripStats };
 
 export type StreamStripTelemetryMode = 'server-proxy' | 'redirect-proxy' | 'client-proxy';

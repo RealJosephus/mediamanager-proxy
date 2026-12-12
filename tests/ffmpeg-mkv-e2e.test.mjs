@@ -251,6 +251,17 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         assert.equal(edgeWindow.status, 200);
         assert.equal(edgeWindow.headers.get('X-Stream-Strip-Mode'), 'client-proxy');
         assert.deepEqual(new Uint8Array(await edgeWindow.arrayBuffer()), part);
+        window.searchParams.set('layout', 'sparse');
+        delegated.searchParams.set('layout', 'sparse');
+        const sparse = await fetch(window, request);
+        /** @type {Awaited<ReturnType<Miniflare['dispatchFetch']>>} */
+        const workerSparse = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
+        for (const response of [sparse, workerSparse]) {
+          assert.equal(response.status, 200);
+          assert.equal(response.headers.get('X-Stream-Window-Layout'), 'sparse');
+          assert.match(response.headers.get('Access-Control-Expose-Headers') ?? '', /X-Stream-Window-Layout/i);
+        }
+        assert.deepEqual(new Uint8Array(await workerSparse.arrayBuffer()), new Uint8Array(await sparse.arrayBuffer()));
         parts.push(part);
         next = end;
       }

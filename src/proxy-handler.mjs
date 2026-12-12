@@ -17,6 +17,7 @@ const EXPOSED_CORS_HEADERS = [
   'X-Stream-Stripped-Tracks',
   'X-Stream-Keep-Tracks',
   'X-Stream-Window-Range',
+  'X-Stream-Window-Layout',
   'X-Stream-Source-ETag',
 ].join(', ');
 
@@ -326,6 +327,11 @@ export function createProxyFetchHandler() {
       ?? parseKeepTracksParam(request.headers.get('X-Stream-Strip-Tracks'));
     const stripDisabled = url.searchParams.get('strip') === '0';
     const effectiveKeepTracks = stripDisabled ? undefined : (overrideKeepTracks ?? ticket.keepTracks);
+    const layout = url.searchParams.get('layout');
+    if (layout !== null && (layout !== 'sparse' || !windowBounds || !effectiveKeepTracks?.length
+      || windowBounds.end - windowBounds.start < 4 || clientRange || url.searchParams.getAll('layout').length !== 1)) {
+      return new Response('Invalid Cluster layout request.', { status: 400, headers: corsHeaders });
+    }
 
     const fetchImpl = env.upstreamFetch ?? fetch;
     let upstreamRes;
@@ -414,6 +420,7 @@ export function createProxyFetchHandler() {
     outHeaders.delete('ETag');
     outHeaders.delete('Last-Modified');
     if (windowBounds && contentRange) outHeaders.set('X-Stream-Window-Range', contentRange);
+    if (layout === 'sparse') outHeaders.set('X-Stream-Window-Layout', layout);
     if (upstreamContentLength) {
       outHeaders.set('X-Stream-Raw-Bytes', upstreamContentLength);
     } else if (windowBounds) {
@@ -428,7 +435,7 @@ export function createProxyFetchHandler() {
       return new Response(null, { status: 200, headers: outHeaders });
     }
 
-    const { stream } = createMatroskaStripStream({ keepTracks,
+    const { stream } = createMatroskaStripStream({ keepTracks, preserveOffsets: layout === 'sparse',
       windowLength: windowBounds ? windowBounds.end - windowBounds.start + 1 : undefined });
     const strippedBody = /** @type {ReadableStream<Uint8Array>} */ (upstreamRes.body).pipeThrough(stream);
     return new Response(strippedBody, {

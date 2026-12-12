@@ -101,6 +101,36 @@ test('single 4 MiB Blu-ray Cluster window strips redundant lossless tracks in < 
   assert.ok(avgMs < 2, `Expected < 2 ms CPU per 4 MiB Cluster window, measured ${avgMs.toFixed(3)} ms`);
 });
 
+test('sparse Clusters preserve gap lengths across split headers, groups and original Voids', async () => {
+  const video = makeSimpleBlock(1, 0, 256, 0x11);
+  const audio = makeSimpleBlock(2, 0, 513, 0x22);
+  const subtitle = makeSubtitleBlockGroup(3, 1000, 'Caption between two gaps');
+  const dropped = makeSubtitleBlockGroup(4, 1000, 'Alternate subtitle');
+  const padding = makeElement([0xec], Uint8Array.of(0xff, 0xff, 0xff, 0xff));
+  const bytes = makeCluster(0, [video, padding, audio, dropped, subtitle, audio], { withCrcAndPrevSize: true });
+  const gap = (/** @type {number} */ size) => Uint8Array.of(0xec, 0x84, 0, 0, size >>> 8, size);
+  const parts = [Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 1, 255, 255, 255, 255, 255, 255, 255),
+    gap(14), Uint8Array.of(0xe7, 0x82, 0, 0), video, gap(padding.length + audio.length + dropped.length), subtitle, gap(audio.length)];
+  const expected = concatUint8Arrays(parts, parts.reduce((n, p) => n + p.length, 0));
+  for (const step of [1, 7, 83, bytes.length]) {
+    const { stream, getStats } = createMatroskaStripStream({ keepTracks: [1, 3], windowLength: bytes.length, preserveOffsets: true });
+    const source = new ReadableStream({
+      start(controller) {
+        for (let i = 0; i < bytes.length; i += step) controller.enqueue(bytes.subarray(i, i + step));
+        controller.close();
+      },
+    });
+    assert.deepEqual(new Uint8Array(await new Response(source.pipeThrough(stream)).arrayBuffer()), expected);
+    assert.equal(getStats().retainedBytes, expected.length);
+    assert.equal(getStats().strippedBlocks, 3);
+  }
+  for (const invalid of [bytes.subarray(0, -1), makeCluster(0, [Uint8Array.of(0xa3)]),
+    makeCluster(0, [Uint8Array.of(0xa3, 0x81, 0x40)]), makeCluster(0, [Uint8Array.of(0xa3, 0x89, 0x81)]),
+    makeCluster(0, [Uint8Array.of(0xec, 0xff)]), concatUint8Arrays([bytes, bytes], bytes.length * 2)]) {
+    assert.throws(() => stripMatroskaClusterBuffer(invalid, [1], { preserveOffsets: true }), /Cluster/);
+  }
+});
+
 test('rejects empty keepTracks configuration', () => {
   assert.throws(() => new MatroskaClusterStripper([]), /keepTracks/);
 });

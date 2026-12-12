@@ -327,6 +327,15 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(upstreamCalls[0].headers.get('Host'), null);
   assert.equal(upstreamCalls[0].headers.get('Range'), `bytes=0-${clusterBytes.byteLength - 1}`);
 
+  for (const target of [signedUrl + '&layout=sparse', winUrl.href + '&layout=other',
+    winUrl.href + '&layout=sparse&strip=0', winUrl.href + '&layout=sparse&layout=sparse']) {
+    assert.equal((await worker.fetch(new Request(target), env)).status, 400);
+  }
+  assert.equal(upstreamCalls.length, 1);
+  const sparse = await worker.fetch(new Request(winUrl.href + '&layout=sparse'), env);
+  assert.equal(sparse.headers.get('X-Stream-Window-Layout'), 'sparse');
+  assert.deepEqual([...new Uint8Array(await sparse.arrayBuffer())], [...strippedBytes, 0xec, 0x84, 0, 0, 0, 10]);
+
   for (const target of [signedUrl, winUrl.href]) {
     const head = await worker.fetch(new Request(target, { method: 'HEAD' }), env);
     assert.equal(head.status, 200);

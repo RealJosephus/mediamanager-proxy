@@ -118,6 +118,9 @@ const MAX_BLOCK_GROUP_PROBE_BYTES = 65536;
 export class MatroskaClusterStripper {
   /** @type {ReadonlySet<number>} */
   #keepTracks;
+  /** @type {number | undefined} */
+  #sparseLength;
+  #pendingGap = 0;
   #state = STATE_TOP_HEADER;
   /** @type {Uint8Array} */
   #scratch = new Uint8Array(64);
@@ -153,13 +156,25 @@ export class MatroskaClusterStripper {
 
   /**
    * @param {Iterable<number>} keepTracks
+   * @param {number} [sparseLength] Exact byte size of a single indexed Cluster.
    */
-  constructor(keepTracks) {
+  constructor(keepTracks, sparseLength) {
+    if (sparseLength !== undefined && (!Number.isSafeInteger(sparseLength) || sparseLength < 5 || sparseLength > 128 * 1024 * 1024)) {
+      throw new Error('Invalid sparse Cluster length.');
+    }
+    this.#sparseLength = sparseLength;
     const set = new Set(Array.from(keepTracks, n => Number(n)).filter(n => Number.isInteger(n) && n > 0));
     if (set.size === 0) {
       throw new Error('keepTracks must include at least one positive integer Matroska track number.');
     }
     this.#keepTracks = set;
+  }
+
+  finish() {
+    if (this.#sparseLength !== undefined && (this.#rawBytes !== this.#sparseLength || this.#clustersEmitted !== 1
+      || this.#state !== STATE_TOP_HEADER || this.#scratchLen || this.#pendingGap)) {
+      throw new Error('Incomplete sparse Matroska Cluster.');
+    }
   }
 
   /** @returns {MatroskaStripStats} */
@@ -185,8 +200,24 @@ export class MatroskaClusterStripper {
     let offset = 0;
     const end = chunk.byteLength;
 
+    // A Cluster-level Void carries the original size of a contiguous gap, including
+    // its element headers. Nested Voids in retained BlockGroups stay opaque.
+    const flushGap = () => {
+      if (!this.#pendingGap) return;
+      const gap = this.#pendingGap;
+      this.#pendingGap = 0;
+      this.#retainedBytes += 6;
+      emit(Uint8Array.of(ID_VOID, 0x84, gap >>> 24, gap >>> 16, gap >>> 8, gap));
+    };
+
+    const omit = (/** @type {number} */ size) => {
+      this.#strippedBytes += size;
+      if (this.#sparseLength !== undefined) this.#pendingGap += size;
+    };
+
     const output = (/** @type {Uint8Array} */ bytes) => {
       if (bytes.byteLength === 0) return;
+      if (this.#pendingGap) flushGap();
       this.#retainedBytes += bytes.byteLength;
       emit(bytes);
     };
@@ -203,6 +234,7 @@ export class MatroskaClusterStripper {
 
     const finishClusterIfDone = () => {
       if (this.#clusterRemaining > 0) return false;
+      if (this.#pendingGap) flushGap();
       if (!this.#clusterHeaderEmitted) {
         this.#strippedBytes += this.#clusterRawHeaderBytes + this.#clusterPrefixBytes;
       }
@@ -358,6 +390,10 @@ export class MatroskaClusterStripper {
         const headerTotal = idParsed.width + sizeParsed.width;
         const rawHeader = shiftScratch(headerTotal);
 
+        if (this.#sparseLength !== undefined && (idParsed.id !== ID_CLUSTER || this.#clustersEmitted
+          || headerTotal + sizeParsed.value !== this.#sparseLength)) {
+          throw new Error('Expected one complete finite Matroska Cluster.');
+        }
         if (idParsed.id === ID_SEGMENT) {
           output(SEGMENT_UNKNOWN_HEADER);
           continue;
@@ -368,8 +404,9 @@ export class MatroskaClusterStripper {
           this.#clusterHeaderEmitted = false;
           this.#clusterPrefix.length = 0;
           this.#clusterPrefixBytes = 0;
+          if (this.#sparseLength !== undefined) ensureClusterEmitted();
           if (this.#clusterRemaining === 0) {
-            this.#strippedBytes += headerTotal;
+            finishClusterIfDone();
             continue;
           }
           this.#state = STATE_CLUSTER_CHILD_HEADER;
@@ -402,6 +439,11 @@ export class MatroskaClusterStripper {
         }
 
         const idParsed = tryReadEbmlId(this.#scratch, 0, this.#scratchLen, 4);
+        if (this.#sparseLength !== undefined && (vintWidth(this.#scratch[0]) >= this.#clusterRemaining
+          || idParsed && this.#scratchLen > idParsed.width
+            && idParsed.width + vintWidth(this.#scratch[idParsed.width]) > this.#clusterRemaining)) {
+          throw new Error('Truncated Cluster element header.');
+        }
         if (!idParsed) break;
         const sizeParsed = tryReadVintValue(this.#scratch, idParsed.width, this.#scratchLen - idParsed.width, true, 8);
         if (!sizeParsed) {
@@ -414,13 +456,16 @@ export class MatroskaClusterStripper {
         const headerTotal = idParsed.width + sizeParsed.width;
         const rawHeader = shiftScratch(headerTotal);
         this.#clusterRemaining -= headerTotal;
+        if (this.#sparseLength !== undefined && sizeParsed.value > this.#clusterRemaining) {
+          throw new Error('Element exceeds the sparse Cluster boundary.');
+        }
         const childSize = Number.isFinite(this.#clusterRemaining)
           ? Math.min(sizeParsed.value, Math.max(0, this.#clusterRemaining))
           : sizeParsed.value;
 
         if (idParsed.id === ID_SIMPLE_BLOCK) {
           if (childSize === 0) {
-            this.#strippedBytes += headerTotal;
+            omit(headerTotal);
             finishClusterIfDone();
             continue;
           }
@@ -432,7 +477,7 @@ export class MatroskaClusterStripper {
 
         if (idParsed.id === ID_BLOCK_GROUP) {
           if (childSize === 0) {
-            this.#strippedBytes += headerTotal;
+            omit(headerTotal);
             finishClusterIfDone();
             continue;
           }
@@ -445,7 +490,7 @@ export class MatroskaClusterStripper {
           continue;
         }
 
-        if (idParsed.id === ID_CLUSTER_TIMESTAMP || idParsed.id === ID_CLUSTER_SILENT_TRACKS) {
+        if (this.#sparseLength === undefined && (idParsed.id === ID_CLUSTER_TIMESTAMP || idParsed.id === ID_CLUSTER_SILENT_TRACKS)) {
           if (childSize === 0) {
             if (this.#clusterHeaderEmitted) output(rawHeader);
             else {
@@ -468,7 +513,7 @@ export class MatroskaClusterStripper {
           || idParsed.id === ID_CRC32
           || idParsed.id === ID_VOID
         ) {
-          this.#strippedBytes += headerTotal + childSize;
+          omit(headerTotal + childSize);
           if (childSize === 0) {
             finishClusterIfDone();
           } else {
@@ -514,7 +559,7 @@ export class MatroskaClusterStripper {
         } else {
           this.#strippedBlocks++;
           this.#strippedTrackSet.add(trackParsed.value);
-          this.#strippedBytes += headerBytes.byteLength + trackParsed.width + this.#childRemaining;
+          omit(headerBytes.byteLength + trackParsed.width + this.#childRemaining);
           if (this.#childRemaining === 0) {
             if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
           } else {
@@ -608,7 +653,7 @@ export class MatroskaClusterStripper {
         } else {
           this.#strippedBlocks++;
           if (resolvedTrack !== null) this.#strippedTrackSet.add(resolvedTrack);
-          this.#strippedBytes += headerBytes.byteLength + merged.byteLength + this.#childRemaining;
+          omit(headerBytes.byteLength + merged.byteLength + this.#childRemaining);
           if (this.#childRemaining === 0) {
             if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
           } else {
@@ -640,12 +685,13 @@ export function concatUint8Arrays(parts, totalLength) {
  * Create a WinterCG TransformStream that rewrites Matroska Clusters to EBML unknown length
  * and zero-copy strips unselected SimpleBlock / BlockGroup payloads on the fly.
  *
- * @param {{ keepTracks: Iterable<number>, windowLength?: number, onStats?: (stats: MatroskaStripStats) => void }} options
+ * @param {{ keepTracks: Iterable<number>, windowLength?: number, preserveOffsets?: boolean, onStats?: (stats: MatroskaStripStats) => void }} options
  * @returns {{ stream: TransformStream<Uint8Array, Uint8Array>, getStats: () => MatroskaStripStats }}
  */
 export function createMatroskaStripStream(options) {
-  const stripper = new MatroskaClusterStripper(options.keepTracks);
   const { windowLength } = options;
+  if (options.preserveOffsets && windowLength === undefined) throw new Error('Sparse output requires a Cluster window.');
+  const stripper = new MatroskaClusterStripper(options.keepTracks, options.preserveOffsets ? windowLength : undefined);
   let bytesRead = 0;
   /** @type {TransformStream<Uint8Array, Uint8Array>} */
   const stream = new TransformStream({
@@ -661,6 +707,7 @@ export function createMatroskaStripStream(options) {
     },
     flush() {
       if (windowLength !== undefined && (bytesRead < 5 || bytesRead !== windowLength)) throw new Error('The Matroska Cluster window is truncated.');
+      stripper.finish();
       options.onStats?.(stripper.stats());
     },
   });
@@ -674,10 +721,11 @@ export function createMatroskaStripStream(options) {
  * Synchronous helper for single-buffer Cluster window stripping and micro-benchmarks.
  * @param {Uint8Array} input
  * @param {Iterable<number>} keepTracks
+ * @param {{ preserveOffsets?: boolean }} [options]
  * @returns {{ output: Uint8Array, stats: MatroskaStripStats }}
  */
-export function stripMatroskaClusterBuffer(input, keepTracks) {
-  const stripper = new MatroskaClusterStripper(keepTracks);
+export function stripMatroskaClusterBuffer(input, keepTracks, options) {
+  const stripper = new MatroskaClusterStripper(keepTracks, options?.preserveOffsets ? input.byteLength : undefined);
   /** @type {Uint8Array[]} */
   const slices = [];
   let total = 0;
@@ -685,6 +733,7 @@ export function stripMatroskaClusterBuffer(input, keepTracks) {
     slices.push(slice);
     total += slice.byteLength;
   });
+  stripper.finish();
   return {
     output: slices.length === 1 ? slices[0] : concatUint8Arrays(slices, total),
     stats: stripper.stats(),
