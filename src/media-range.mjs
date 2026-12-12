@@ -1,5 +1,33 @@
 // @ts-check
 
+const byteRequest = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/iu;
+
+/**
+ * @param {string | null | undefined} validator
+ * @param {Headers} headers
+ */
+export function matchesMediaValidator(validator, headers) {
+  if (validator == null) return true;
+  if (/^"[\x21\x23-\x7e\x80-\xff]*"$/u.test(validator)) return headers.get('ETag') === validator;
+  if (headers.get('Last-Modified') !== validator) return false;
+  const date = new Date(validator);
+  return Number.isFinite(date.getTime()) && date.toUTCString() === validator;
+}
+
+/**
+ * A 416 for a satisfiable single range must not signal end of media.
+ * @param {string | null} requested
+ * @param {Headers} headers
+ */
+export function confirmsEndOfMedia(requested, headers) {
+  const request = byteRequest.exec(requested ?? '');
+  const match = /^bytes \*\/(\d+)$/iu.exec(headers.get('Content-Range') ?? '');
+  if (!request || !match || !request[1] && !request[2]) return false;
+  if (!request[1]) return BigInt(request[2]) === 0n;
+  const start = BigInt(request[1]);
+  return (!request[2] || BigInt(request[2]) >= start) && start >= BigInt(match[1]);
+}
+
 /**
  * Check a single partial response against the original request, before forwarding
  * any headers. A closed file read can be clipped at EOF, a Cluster cannot.
@@ -10,11 +38,10 @@
  * @returns {bigint | undefined}
  */
 export function mediaRangeLength(requested, validator, headers, { exact, requireTotal } = {}) {
-  const request = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/iu.exec(requested ?? '');
+  const request = byteRequest.exec(requested ?? '');
   const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/iu.exec(headers.get('Content-Range') ?? '');
   if (!request || !actual || !request[1] && !request[2]) return;
-  if (validator && (validator.startsWith('W/') ||
-    validator.startsWith('"') && headers.get('ETag') !== validator)) return;
+  if (!matchesMediaValidator(validator, headers)) return;
   if ((headers.get('Content-Encoding') ?? 'identity').toLowerCase() !== 'identity') return;
   const start = BigInt(actual[1]), end = BigInt(actual[2]);
   const total = actual[3] === '*' ? undefined : BigInt(actual[3]);

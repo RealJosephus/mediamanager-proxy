@@ -1,6 +1,6 @@
 // @ts-check
 
-import { exactMediaBody, mediaRangeLength } from './media-range.mjs';
+import { confirmsEndOfMedia, exactMediaBody, matchesMediaValidator, mediaRangeLength } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
@@ -349,6 +349,16 @@ export function createProxyFetchHandler() {
     outHeaders.set('X-Stream-Strip-Mode', stripMode);
     const upstreamContentLength = upstreamRes.headers.get('Content-Length');
     const contentRange = upstreamRes.headers.get('Content-Range');
+    if (upstreamRes.status === 416 && !clientRange?.includes(',')) {
+      // Upstream error documents can include private storage details. Keep only the verified length.
+      await upstreamRes.body?.cancel();
+      if (!confirmsEndOfMedia(upstreamHeaders.get('Range'), upstreamRes.headers) || windowBounds)
+        return new Response(null, { status: 502, headers: corsHeaders });
+      outHeaders.set('Content-Range', /** @type {string} */ (contentRange));
+      outHeaders.delete('Content-Type');
+      outHeaders.delete('Content-Length');
+      return new Response(null, { status: 416, headers: outHeaders });
+    }
     if (ticket.profileGrant && upstreamRes.status !== 206) {
       await upstreamRes.body?.cancel();
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
@@ -360,6 +370,10 @@ export function createProxyFetchHandler() {
     let rangeLength;
     const multipart = clientRange?.includes(',') && !bounds &&
       /^multipart\/byteranges\s*;/iu.test(upstreamRes.headers.get('Content-Type') ?? '');
+    if (upstreamRes.status === 206 && multipart && !matchesMediaValidator(clientIfRange, upstreamRes.headers)) {
+      await upstreamRes.body?.cancel();
+      return new Response(null, { status: 502, headers: corsHeaders });
+    }
     if ((upstreamRes.status === 206 && !multipart) || bounds && upstreamRes.ok) {
       rangeLength = mediaRangeLength(upstreamHeaders.get('Range'), clientIfRange, upstreamRes.headers,
         { exact: !!windowBounds, requireTotal: !!ticket.profileGrant });

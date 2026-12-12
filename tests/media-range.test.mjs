@@ -19,6 +19,39 @@ test('single range checks retain exact offsets above 2^53 and handle suffixes an
   assert.equal(mediaRangeLength('bytes=-4', null, headers), undefined);
 });
 
+test('partial reads require the exact strong tag or the same HTTP last modification date', () => {
+  const date = 'Sun, 06 Nov 1994 08:49:37 GMT';
+  const headers = new Headers({ 'Content-Range': 'bytes 2-4/10', 'Last-Modified': date, ETag: '"one"' });
+  assert.equal(mediaRangeLength('bytes=2-4', date, headers), 3n);
+  assert.equal(mediaRangeLength('bytes=2-4', '"one"', headers), 3n);
+  for (const bad of [date.replace('37', '38'), 'W/"one"', '"two"', '"one", "two"', 'not-a-date', ''])
+    assert.equal(mediaRangeLength('bytes=2-4', bad, headers), undefined);
+  headers.delete('Last-Modified');
+  assert.equal(mediaRangeLength('bytes=2-4', date, headers), undefined);
+});
+
+test('accept only consistent unsatisfied media ranges and discard upstream diagnostics', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) {
+    for (const range of ['bytes=16-', 'bytes=9007199254740993-', 'bytes=15-17', 'bytes=-1', 'bytes=1-4']) {
+      const result = await handle(new Request(address, { method, headers: { Range: range } }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response('private diagnostics', {
+          status: 416, headers: { 'Content-Range': 'bytes */16', 'Content-Length': '19' },
+        }),
+      });
+      const eof = range === 'bytes=16-' || range === 'bytes=9007199254740993-';
+      assert.equal(result.status, eof ? 416 : 502);
+      assert.equal(result.headers.get('Content-Range'), eof ? 'bytes */16' : null);
+      assert.equal(result.headers.get('Content-Length'), null);
+      assert.equal(await result.text(), '');
+    }
+  }
+});
+
 test('raw GET and HEAD reject incorrect spans and changed editions before forwarding a partial response', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
