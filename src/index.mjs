@@ -23,3 +23,5 @@ export {
   isPrivateOrLoopbackHost,
   parseKeepTracksParam,
 } from './proxy-handler.mjs';
+
+export { exactMediaBody, mediaRangeLength } from './media-range.mjs';

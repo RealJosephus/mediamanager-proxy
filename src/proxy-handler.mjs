@@ -1,5 +1,6 @@
 // @ts-check
 
+import { exactMediaBody, mediaRangeLength } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
@@ -30,6 +31,8 @@ const FORBIDDEN_UPSTREAM_HEADER_NAMES = new Set([
   'transfer-encoding',
   'upgrade',
   'content-length',
+  'range',
+  'if-range',
 ]);
 
 /**
@@ -91,7 +94,7 @@ function parseWindowBounds(raw) {
   if (!match) throw new Error('Invalid window parameter; expected start-end.');
   const start = Number(match[1]);
   const end = Number(match[2]);
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start || end - start >= 128 * 1024 * 1024) {
     throw new Error('Invalid window byte bounds.');
   }
   return { start, end };
@@ -350,29 +353,23 @@ export function createProxyFetchHandler() {
       await upstreamRes.body?.cancel();
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }
-    if (upstreamRes.headers.has('Content-Encoding') && upstreamRes.headers.get('Content-Encoding') !== 'identity') {
+    if (upstreamRes.headers.has('Content-Encoding') && upstreamRes.headers.get('Content-Encoding')?.toLowerCase() !== 'identity') {
       await upstreamRes.body?.cancel();
       return new Response('Upstream media must use identity encoding.', { status: 502, headers: corsHeaders });
     }
     let rangeLength;
-    if (bounds && upstreamRes.ok) {
-      // Some origins serve 206 even after the object named by If-Range was replaced.
-      if (clientIfRange && (clientIfRange.startsWith('W/') ||
-        clientIfRange.startsWith('"') && upstreamRes.headers.get('ETag') !== clientIfRange)) {
-        await upstreamRes.body?.cancel();
-        return new Response('Upstream media version changed.', { status: 502, headers: corsHeaders });
-      }
-      const { start, end } = bounds;
-      const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(contentRange ?? '');
-      const size = Number(actual?.[3]);
-      const last = !windowBounds && Number.isSafeInteger(size) ? Math.min(end, size - 1) : end;
-      const validSize = actual?.[3] === '*' ? !ticket.profileGrant : Number.isSafeInteger(size) && size > last;
-      rangeLength = last - start + 1;
-      if (upstreamRes.status !== 206 || Number(actual?.[1]) !== start || Number(actual?.[2]) !== last
-        || !validSize || rangeLength <= 0 || upstreamContentLength !== null && Number(upstreamContentLength) !== rangeLength) {
+    const multipart = clientRange?.includes(',') && !bounds &&
+      /^multipart\/byteranges\s*;/iu.test(upstreamRes.headers.get('Content-Type') ?? '');
+    if ((upstreamRes.status === 206 && !multipart) || bounds && upstreamRes.ok) {
+      rangeLength = mediaRangeLength(upstreamHeaders.get('Range'), clientIfRange, upstreamRes.headers,
+        { exact: !!windowBounds, requireTotal: !!ticket.profileGrant });
+      if (upstreamRes.status !== 206 || rangeLength === undefined || (request.method !== 'HEAD' && !upstreamRes.body)) {
         await upstreamRes.body?.cancel();
         return new Response('Upstream did not serve the requested byte window.', { status: 502, headers: corsHeaders });
       }
+    } else if (upstreamRes.ok && contentRange) {
+      await upstreamRes.body?.cancel();
+      return new Response('Unexpected upstream byte range.', { status: 502, headers: corsHeaders });
     }
     const keepTracks =
       upstreamRes.ok
@@ -389,17 +386,7 @@ export function createProxyFetchHandler() {
       outHeaders.set('X-Stream-Stripped-Bytes', '0');
       if (request.method === 'HEAD') await upstreamRes.body?.cancel();
       let body = request.method === 'HEAD' ? null : upstreamRes.body;
-      if (body && ticket.profileGrant && rangeLength !== undefined) {
-        let remaining = rangeLength;
-        body = body.pipeThrough(new TransformStream({
-          transform(chunk, controller) {
-            remaining -= chunk.byteLength;
-            if (remaining < 0) throw Error('Oversized media range');
-            controller.enqueue(chunk);
-          },
-          flush() { if (remaining) throw Error('Incomplete media range'); },
-        }));
-      }
+      if (body && rangeLength !== undefined) body = exactMediaBody(body, rangeLength);
       return new Response(body, {
         status: upstreamRes.status,
         headers: outHeaders,
