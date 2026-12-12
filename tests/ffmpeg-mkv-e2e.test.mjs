@@ -32,7 +32,7 @@ function findClusterWindows(bytes) {
     for (let index = 1; index < width; index++) length = length * 256 + bytes[start + 4 + index];
     const end = start + 4 + width + length;
     assert.ok(end <= bytes.byteLength, 'The fixture Cluster must fit in the file');
-    windows.push({ start, end });
+    windows.push({ start, end, width });
     start = end - 1;
   }
   return windows;
@@ -233,7 +233,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       }
       const parts = [];
       let next = 0;
-      for (const [index, { start, end }] of windows.entries()) {
+      for (const [index, { start, end, width }] of windows.entries()) {
         if (next < start) parts.push(await fetchRaw(next, start));
         const window = new URL(signedUrl);
         window.searchParams.set('window', `${start}-${end - 1}`);
@@ -261,7 +261,24 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
           assert.equal(response.headers.get('X-Stream-Window-Layout'), 'sparse');
           assert.match(response.headers.get('Access-Control-Expose-Headers') ?? '', /X-Stream-Window-Layout/i);
         }
-        assert.deepEqual(new Uint8Array(await workerSparse.arrayBuffer()), new Uint8Array(await sparse.arrayBuffer()));
+        const reference = new Uint8Array(await sparse.arrayBuffer());
+        assert.deepEqual(new Uint8Array(await workerSparse.arrayBuffer()), reference);
+        // Keep the muxer's actual child bytes and all file coordinates. Both
+        // deployments must emit the same gap map for the streaming size marker.
+        const size = sourceBytes.slice(start + 4, start + 4 + width);
+        sourceBytes.fill(255, start + 4, start + 4 + width);
+        sourceBytes[start + 4] = 255 >>> (width - 1);
+        try {
+          const unknown = await fetch(window, request);
+          const unknownWorker = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
+          for (const response of [unknown, unknownWorker]) {
+            assert.equal(response.status, 200);
+            assert.equal(response.headers.get('X-Stream-Window-Layout'), 'sparse');
+            assert.deepEqual(new Uint8Array(await response.arrayBuffer()), reference);
+          }
+        } finally {
+          sourceBytes.set(size, start + 4);
+        }
         parts.push(part);
         next = end;
       }

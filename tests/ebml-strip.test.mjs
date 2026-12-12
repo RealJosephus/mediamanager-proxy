@@ -131,6 +131,39 @@ test('sparse Clusters preserve gap lengths across split headers, groups and orig
   }
 });
 
+test('a sparse window bounds an unknown-size Cluster only at complete element boundaries', async () => {
+  const video = makeSimpleBlock(1, 0, 32, 0x11);
+  // Segment IDs inside a frame must never terminate a Cluster.
+  video.set([0x1f, 0x43, 0xb6, 0x75, 0x1c, 0x53, 0xbb, 0x6b], 8);
+  const other = makeSimpleBlock(2, 0, 16, 0x22);
+  const finite = makeCluster(0, [video, other]);
+  const expected = stripMatroskaClusterBuffer(finite, [1], { preserveOffsets: true }).output;
+  for (const width of [1, 2, 3, 8]) {
+    const header = new Uint8Array(4 + width).fill(255);
+    header.set(finite.subarray(0, 4));
+    header[4] = 255 >>> (width - 1);
+    const bytes = concatUint8Arrays([header, finite.subarray(5)], header.length + finite.length - 5);
+    for (const step of [1, 5, bytes.length]) {
+      const { stream, getStats } = createMatroskaStripStream({ keepTracks: [1], windowLength: bytes.length, preserveOffsets: true });
+      const source = new ReadableStream({
+        start(controller) {
+          for (let i = 0; i < bytes.length; i += step) controller.enqueue(bytes.subarray(i, i + step));
+          controller.close();
+        },
+      });
+      assert.deepEqual(new Uint8Array(await new Response(source.pipeThrough(stream)).arrayBuffer()), expected);
+      assert.equal(getStats().rawBytes, bytes.length);
+      assert.equal(getStats().strippedBlocks, 1);
+    }
+    for (const sibling of [finite, makeElement([0x1c, 0x53, 0xbb, 0x6b], Uint8Array.of(0)),
+      makeElement([0x12, 0x54, 0xc3, 0x67], Uint8Array.of(0)), Uint8Array.of(0xa3, 0x84, 0x40, 1, 0, 0)]) {
+      const extra = concatUint8Arrays([bytes, sibling], bytes.length + sibling.length);
+      assert.throws(() => stripMatroskaClusterBuffer(extra, [1], { preserveOffsets: true }), /Cluster/);
+    }
+    assert.throws(() => stripMatroskaClusterBuffer(bytes.subarray(0, -1), [1], { preserveOffsets: true }), /Cluster/);
+  }
+});
+
 test('rejects empty keepTracks configuration', () => {
   assert.throws(() => new MatroskaClusterStripper([]), /keepTracks/);
 });

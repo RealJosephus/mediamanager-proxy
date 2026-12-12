@@ -31,7 +31,7 @@ const CLUSTER_UNKNOWN_HEADER = new Uint8Array([
 ]);
 
 const TOP_LEVEL_4BYTE_IDS = new Set([
-  ID_CLUSTER, ID_SEEK_HEAD, ID_INFO, ID_TRACKS, ID_CUES, ID_ATTACHMENTS, ID_CHAPTERS, ID_TAGS,
+  0x1a45dfa3, ID_SEGMENT, ID_CLUSTER, ID_SEEK_HEAD, ID_INFO, ID_TRACKS, ID_CUES, ID_ATTACHMENTS, ID_CHAPTERS, ID_TAGS,
 ]);
 
 /**
@@ -391,15 +391,18 @@ export class MatroskaClusterStripper {
         const rawHeader = shiftScratch(headerTotal);
 
         if (this.#sparseLength !== undefined && (idParsed.id !== ID_CLUSTER || this.#clustersEmitted
-          || headerTotal + sizeParsed.value !== this.#sparseLength)) {
-          throw new Error('Expected one complete finite Matroska Cluster.');
+          || headerTotal >= this.#sparseLength || !sizeParsed.unknown && headerTotal + sizeParsed.value !== this.#sparseLength)) {
+          throw new Error('Expected one complete Matroska Cluster.');
         }
         if (idParsed.id === ID_SEGMENT) {
           output(SEGMENT_UNKNOWN_HEADER);
           continue;
         }
         if (idParsed.id === ID_CLUSTER) {
-          this.#clusterRemaining = sizeParsed.value;
+          // A closed sparse request can bound an unknown-size Cluster. Inspect
+          // child boundaries below so a missing index entry cannot hide a sibling.
+          this.#clusterRemaining = sizeParsed.unknown && this.#sparseLength !== undefined
+            ? this.#sparseLength - headerTotal : sizeParsed.value;
           this.#clusterRawHeaderBytes = headerTotal;
           this.#clusterHeaderEmitted = false;
           this.#clusterPrefix.length = 0;
@@ -445,6 +448,9 @@ export class MatroskaClusterStripper {
           throw new Error('Truncated Cluster element header.');
         }
         if (!idParsed) break;
+        if (this.#sparseLength !== undefined && TOP_LEVEL_4BYTE_IDS.has(idParsed.id)) {
+          throw new Error('Sparse Cluster window crosses a Segment element boundary.');
+        }
         const sizeParsed = tryReadVintValue(this.#scratch, idParsed.width, this.#scratchLen - idParsed.width, true, 8);
         if (!sizeParsed) {
           if (offset < end) {
@@ -464,6 +470,7 @@ export class MatroskaClusterStripper {
           : sizeParsed.value;
 
         if (idParsed.id === ID_SIMPLE_BLOCK) {
+          if (this.#sparseLength !== undefined && childSize < 4) throw new Error('Truncated sparse Cluster SimpleBlock.');
           if (childSize === 0) {
             omit(headerTotal);
             finishClusterIfDone();
@@ -538,6 +545,9 @@ export class MatroskaClusterStripper {
       if (this.#state === STATE_SIMPLE_BLOCK_TRACK) {
         const maxTrackBytes = Math.min(4, this.#childRemaining);
         fillScratch(maxTrackBytes);
+        if (this.#sparseLength !== undefined && this.#scratchLen && vintWidth(this.#scratch[0]) + 3 > this.#childRemaining) {
+          throw new Error('Truncated sparse Cluster track header.');
+        }
         const trackParsed = tryReadVintValue(this.#scratch, 0, Math.min(this.#scratchLen, maxTrackBytes), false, 4);
         if (!trackParsed) break;
         const trackBytes = shiftScratch(trackParsed.width);
