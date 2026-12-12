@@ -15,22 +15,29 @@ assert.ok(Number.isInteger(ticksPerSecond) && ticksPerSecond > 0);
 const bytes = bluRayWindow();
 const sha256 = createHash('sha256').update(bytes).digest('hex');
 const iterations = 4096;
-const expected = runWindow(bytes);
+const compact = runWindow(bytes);
+const sparse = runWindow(bytes, true);
 assert.ok(bytes.length > 4 * 1024 * 1024);
-assert.equal(expected.rawBytes, bytes.length);
-assert.equal(expected.retainedBlocks, 96);
-assert.equal(expected.strippedBlocks, 32);
-assert.equal(expected.emitted, expected.retainedBytes);
+for (const expected of [compact, sparse]) {
+  assert.equal(expected.rawBytes, bytes.length);
+  assert.equal(expected.retainedBlocks, 96);
+  assert.equal(expected.strippedBlocks, 32);
+  assert.equal(expected.emitted, expected.retainedBytes);
+}
+// One gap for the index fields and one for each discarded TrueHD block.
+assert.equal(sparse.emitted, compact.emitted + 33 * 6);
 
 const worker = `
   import { bluRayWindow, runWindow } from './cluster-window.mjs';
   const bytes = bluRayWindow();
   export default {
     async fetch(request) {
-      const iterations = Number(new URL(request.url).pathname.slice(1));
+      const url = new URL(request.url);
+      const iterations = Number(url.pathname.slice(1));
+      const preserveOffsets = url.searchParams.get('layout') === 'sparse';
       let emitted = 0;
       for (let i = 0; i < iterations; i++) {
-        const window = runWindow(bytes);
+        const window = runWindow(bytes, preserveOffsets);
         if (window.retainedBlocks !== 96 || window.strippedBlocks !== 32) throw Error('Block count changed');
         emitted += window.emitted;
       }
@@ -48,15 +55,19 @@ const edge = new Miniflare({ cf: false, workers: [{ config: {
   } },
 } }] });
 
-/** @param {number} count */
-async function runWorker(count) {
-  const response = await edge.dispatchFetch('https://benchmark.example/' + count);
+/**
+ * @param {number} count
+ * @param {boolean} preserveOffsets
+ */
+async function runWorker(count, preserveOffsets) {
+  const expected = preserveOffsets ? sparse : compact;
+  const response = await edge.dispatchFetch('https://benchmark.example/' + count + (preserveOffsets ? '?layout=sparse' : ''));
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { emitted: expected.emitted * count, sha256 });
 }
 
 try {
-  await runWorker(128);
+  await runWorker(128, false);
   const children = readFileSync('/proc/self/task/' + process.pid + '/children', 'utf8').trim().split(/\s+/);
   const runtimes = children.filter(pid => pid && basename(readlinkSync('/proc/' + pid + '/exe')).startsWith('workerd'));
   assert.equal(runtimes.length, 1, 'Expected exactly one workerd child');
@@ -66,23 +77,31 @@ try {
     const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
     return Number(fields[11]) + Number(fields[12]);
   }
-  const start = runtimeTicks();
-  await runWorker(iterations);
-  const ticks = runtimeTicks() - start;
-  assert.ok(ticks > 0, 'No workerd CPU samples');
-  const workerdCpuMs = ticks * 1000 / ticksPerSecond / iterations;
-  for (let i = 0; i < 128; i++) runWindow(bytes);
-  const initial = process.threadCpuUsage();
-  let emitted = 0;
-  for (let i = 0; i < iterations; i++) emitted += runWindow(bytes).emitted;
-  const cpu = process.threadCpuUsage(initial);
-  assert.equal(emitted, expected.emitted * iterations);
-  const nodeCpuMs = (cpu.user + cpu.system) / (1000 * iterations);
+  const layouts = [];
+  for (const [layout, expected] of Object.entries({ compact, sparse })) {
+    const preserveOffsets = layout === 'sparse';
+    if (preserveOffsets) await runWorker(128, true);
+    const start = runtimeTicks();
+    await runWorker(iterations, preserveOffsets);
+    const ticks = runtimeTicks() - start;
+    assert.ok(ticks > 0, 'No workerd CPU samples');
+    const workerdCpuMs = ticks * 1000 / ticksPerSecond / iterations;
+    for (let i = 0; i < 128; i++) runWindow(bytes, preserveOffsets);
+    const initial = process.threadCpuUsage();
+    let emitted = 0;
+    for (let i = 0; i < iterations; i++) emitted += runWindow(bytes, preserveOffsets).emitted;
+    const cpu = process.threadCpuUsage(initial);
+    assert.equal(emitted, expected.emitted * iterations);
+    const nodeCpuMs = (cpu.user + cpu.system) / (1000 * iterations);
+    layouts.push({ layout, ticks, workerdCpuMs, nodeCpuMs, expected });
+  }
   const report = JSON.stringify({ revision: process.env.GITHUB_SHA, fixtureBytes: bytes.length, sha256,
-    iterations, ticksPerSecond, ticks, workerdCpuMs, nodeCpuMs, expected }, null, 2);
+    iterations, ticksPerSecond, layouts }, null, 2);
   console.log(report);
   if (process.argv[2]) await writeFile(process.argv[2], report + '\n');
-  assert.ok(workerdCpuMs < 2 && nodeCpuMs < 2, 'Expected less than 2 ms CPU per Cluster');
+  for (const { layout, workerdCpuMs, nodeCpuMs } of layouts) {
+    assert.ok(workerdCpuMs < 2 && nodeCpuMs < 2, `Expected less than 2 ms CPU per ${layout} Cluster`);
+  }
 } finally {
   await edge.dispose();
 }

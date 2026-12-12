@@ -95,12 +95,16 @@ export function bluRayWindow() {
   return makeCluster(4000, blocks, { withCrcAndPrevSize: true });
 }
 
-/** @param {Uint8Array} windowBuf */
-export function runWindow(windowBuf) {
-  const stripper = new MatroskaClusterStripper([1, 2]);
+/**
+ * @param {Uint8Array} windowBuf
+ * @param {boolean} [preserveOffsets]
+ */
+export function runWindow(windowBuf, preserveOffsets = false) {
+  const stripper = new MatroskaClusterStripper([1, 2], preserveOffsets ? windowBuf.byteLength : undefined);
   let emitted = 0;
   for (let offset = 0; offset < windowBuf.byteLength; offset += 64 * 1024) {
     stripper.push(windowBuf.subarray(offset, offset + 64 * 1024), chunk => { emitted += chunk.byteLength; });
   }
+  stripper.finish();
   return { ...stripper.stats(), emitted };
 }
