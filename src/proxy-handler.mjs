@@ -16,6 +16,7 @@ const EXPOSED_CORS_HEADERS = [
   'X-Stream-Stripped-Tracks',
   'X-Stream-Keep-Tracks',
   'X-Stream-Window-Range',
+  'X-Stream-Source-ETag',
 ].join(', ');
 
 const FORBIDDEN_UPSTREAM_HEADER_NAMES = new Set([
@@ -355,6 +356,12 @@ export function createProxyFetchHandler() {
     }
     let rangeLength;
     if (bounds && upstreamRes.ok) {
+      // Some origins serve 206 even after the object named by If-Range was replaced.
+      if (clientIfRange && (clientIfRange.startsWith('W/') ||
+        clientIfRange.startsWith('"') && upstreamRes.headers.get('ETag') !== clientIfRange)) {
+        await upstreamRes.body?.cancel();
+        return new Response('Upstream media version changed.', { status: 502, headers: corsHeaders });
+      }
       const { start, end } = bounds;
       const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/u.exec(contentRange ?? '');
       const size = Number(actual?.[3]);
@@ -400,6 +407,8 @@ export function createProxyFetchHandler() {
     }
 
     // Raw byte offsets and validators describe the upstream representation only.
+    const sourceTag = outHeaders.get('ETag');
+    if (windowBounds && sourceTag) outHeaders.set('X-Stream-Source-ETag', sourceTag);
     outHeaders.delete('Accept-Ranges');
     outHeaders.delete('ETag');
     outHeaders.delete('Last-Modified');

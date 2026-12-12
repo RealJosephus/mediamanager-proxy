@@ -306,10 +306,12 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   winUrl.searchParams.set('window', `0-${clusterBytes.byteLength - 1}`);
 
   const stripRes = await worker.fetch(new Request(winUrl.href, {
-    headers: { Origin: 'https://app.mediamanager.dev' },
+    headers: { Origin: 'https://app.mediamanager.dev', 'If-Range': '"mkv-v1"' },
   }), env);
   assert.equal(stripRes.status, 200);
   assert.equal(stripRes.headers.get('X-Stream-Strip-Mode'), 'redirect-proxy');
+  assert.equal(stripRes.headers.get('X-Stream-Source-ETag'), '"mkv-v1"');
+  assert.ok(stripRes.headers.get('Access-Control-Expose-Headers')?.includes('X-Stream-Source-ETag'));
   assert.equal(stripRes.headers.get('X-Stream-Raw-Bytes'), String(clusterBytes.byteLength));
   assert.equal(stripRes.headers.get('X-Stream-Window-Range'), `bytes 0-${clusterBytes.byteLength - 1}/${clusterBytes.byteLength}`);
   for (const header of ['Content-Length', 'Content-Range', 'Accept-Ranges', 'ETag']) assert.equal(stripRes.headers.has(header), false);
@@ -319,6 +321,7 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.ok(strippedBytes.byteLength < clusterBytes.byteLength);
 
   assert.equal(upstreamCalls.length, 1);
+  assert.equal(upstreamCalls[0].headers.get('If-Range'), '"mkv-v1"');
   assert.equal(upstreamCalls[0].headers.get('Referer'), 'https://drive.example.org/');
   assert.equal(upstreamCalls[0].headers.get('Cookie'), 'drive_auth=tok123');
   assert.equal(upstreamCalls[0].headers.get('Host'), null);
@@ -330,10 +333,19 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
     assert.equal(head.body, null);
     assert.equal(head.headers.get('X-Stream-Raw-Bytes'), String(clusterBytes.byteLength));
     assert.equal(head.headers.get('X-Stream-Keep-Tracks'), '1');
+    assert.equal(head.headers.get('X-Stream-Source-ETag'), target === signedUrl ? null : '"mkv-v1"');
     for (const name of ['Content-Length', 'Content-Range', 'ETag', 'Last-Modified', 'Accept-Ranges']) {
       assert.equal(head.headers.has(name), false, name);
     }
     assert.equal(upstreamCalls.at(-1)?.method, 'HEAD');
+  }
+
+  for (const method of ['GET', 'HEAD']) {
+    for (const tag of ['"previous-edition"', 'W/"mkv-v1"']) {
+      const stale = await worker.fetch(new Request(winUrl.href, { method, headers: { 'If-Range': tag } }), env);
+      assert.equal(stale.status, 502);
+      assert.equal(stale.headers.has('X-Stream-Window-Range'), false);
+    }
   }
 
   // An ordinary Range request keeps the original offsets even with signed track selections.
@@ -341,6 +353,8 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
     headers: { Range: 'bytes=0-9', Origin: 'https://app.mediamanager.dev' },
   }), env);
   assert.equal(rangeRes.status, 206);
+  assert.equal(rangeRes.headers.get('ETag'), '"mkv-v1"');
+  assert.equal(rangeRes.headers.has('X-Stream-Source-ETag'), false);
   assert.equal(rangeRes.headers.get('Content-Range'), `bytes 0-9/${clusterBytes.byteLength}`);
   assert.equal(rangeRes.headers.get('Content-Length'), '10');
   const rawSlice = new Uint8Array(await rangeRes.arrayBuffer());
