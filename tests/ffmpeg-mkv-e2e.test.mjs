@@ -270,6 +270,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         sourceBytes[start + 4] = 255 >>> (width - 1);
         try {
           const unknown = await fetch(window, request);
+          /** @type {Awaited<ReturnType<Miniflare['dispatchFetch']>>} */
           const unknownWorker = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
           for (const response of [unknown, unknownWorker]) {
             assert.equal(response.status, 200);
