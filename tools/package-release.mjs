@@ -6,8 +6,6 @@ import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
 
 const repository = 'https://github.com/RealJosephus/mediamanager-proxy';
-const nodeRevision = '5ce7963b998f5e944b6f18def1dbe23e7e2e164d';
-const nodeLicenseSha256 = '0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b';
 const manifestName = 'build-manifest.json';
 const noticesName = 'THIRD-PARTY-NOTICES.txt';
 const runtimePaths = ['src', 'package.json', 'package-lock.json', 'LICENSE', 'README.md', 'wrangler.toml'];
@@ -40,7 +38,10 @@ async function runtimeMetadata(root, revision, container) {
     const dockerfile = await readFile('Dockerfile', 'utf8');
     const base = /^FROM (node:([\d.]+)-alpine@sha256:[a-f0-9]{64}) AS base$/m.exec(dockerfile);
     const license = 'tools/third-party/node-LICENSE.txt';
-    if (!base || base[2] !== process.versions.node || await digest(license) !== nodeLicenseSha256)
+    const { image, revision: nodeRevision, licenseSha256: nodeLicenseSha256 } =
+      JSON.parse(await readFile('tools/third-party/node.json', 'utf8'));
+    if (!base || base[1] !== image || base[2] !== process.versions.node || !/^[0-9a-f]{40}$/.test(nodeRevision)
+      || await digest(license) !== nodeLicenseSha256)
       throw new Error('Container runtime or its upstream license differs from the release pin');
     environment = { image: base[1], node: { repository: 'https://github.com/nodejs/node', revision: nodeRevision,
       version: process.versions.node, licenseSha256: nodeLicenseSha256 } };

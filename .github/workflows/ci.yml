@@ -44,6 +44,9 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      - name: Compare the container version and notices with the pinned Node sources
+        if: runner.os == 'Linux'
+        run: node tools/node-source.mjs check
       - name: Verify the source archive and deployable Node and Worker package
         if: runner.os == 'Linux'
         run: |

@@ -1,0 +1,5 @@
+{
+  "image": "node:24.24.0-alpine@sha256:0b019592717d952c939500c73f855a8441f7b6d0b9ad4b4cdcaf086c7de477c4",
+  "revision": "5ce7963b998f5e944b6f18def1dbe23e7e2e164d",
+  "licenseSha256": "0d3371e921ea91519c5fb046f169eb2fb3ac3a9cee53d06a7e87604425dc491b"
+}

@@ -34,6 +34,18 @@ Apply the media API's ingress restrictions to the issuer location. The issuer ac
 
 Tickets last five minutes. During playback the player can renew the current stream through its owning slot. To revoke an operator approval, remove its row on **every serving instance** and reload the configuration. Use a new revision if the same profile is later approved again. Removing or rotating the row rejects already issued tickets on their next read. Revoking the source login also revokes access at the media API. An in-flight bounded read can finish.
 
+## Updating the container runtime
+
+The [source lock](tools/third-party/node.json) binds the Alpine image digest to a Node commit and its bundled license. Use the full Node release commit and a digest-pinned image of the form `node:VERSION-alpine@sha256:DIGEST`. The preview checks the upstream version header and prints the license digest. Review the corresponding upstream license before updating.
+
+```sh
+node tools/node-source.mjs preview COMMIT IMAGE
+node tools/node-source.mjs update COMMIT IMAGE LICENSE_SHA256
+node tools/node-source.mjs check
+```
+
+Commit the Dockerfile, lock and license together. CI compares the license byte for byte with the upstream release. Packaging checks the actual runtime version inside the image using the local files, so building the image requires no license download.
+
 ## Playback capability
 
 Web and PWA decoder playback can strip unselected **embedded audio** from finite, indexed, multi-audio Matroska DirectPlay streams. Video, subtitle and other tracks remain available. Track changes acquire a fresh selection at the current playback position. Ordinary metadata reads use raw byte ranges. Only complete supported Clusters are compacted. The decoder reconstructs source byte offsets locally for seeking.
