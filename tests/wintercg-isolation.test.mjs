@@ -3,17 +3,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
-import { readFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { workerModules } from './worker-modules.mjs';
 import { buildSignedProxyUrl } from '../src/index.mjs';
-
-const rootDir = fileURLToPath(new URL('..', import.meta.url));
 
 test('proxy core and Cloudflare Worker entry execute in a strict WinterCG sandbox without Node globals and support per-window dynamic track switching', async () => {
   // Verify zero Node-specific identifiers (`Buffer`, `process.`, `node:`) exist in WinterCG core modules
-  for (const rel of ['src/ebml-strip.mjs', 'src/crypto-ticket.mjs', 'src/profile-tickets.mjs', 'src/proxy-handler.mjs', 'src/worker.mjs']) {
-    const code = await readFile(join(rootDir, rel), 'utf8');
+  for (const { name: rel, contents: code } of await workerModules()) {
     assert.equal(/\b(?:Buffer|process)\b|from\s+['"]node:/.test(code), false, `Node global leaked into WinterCG module ${rel}`);
   }
 

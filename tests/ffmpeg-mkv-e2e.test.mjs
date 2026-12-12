@@ -10,6 +10,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { Miniflare } from 'miniflare';
 import { buildSignedProxyUrl, concatUint8Arrays } from '../src/index.mjs';
+import { workerModules } from './worker-modules.mjs';
 import { createNodeProxyServer } from '../src/node-server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -151,8 +152,8 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         `Expected >50% bandwidth savings from stripping 6ch PCM track, got ${(savedRatio * 100).toFixed(1)}%`,
       );
 
-      const modules = await Promise.all(['worker.mjs', 'proxy-handler.mjs', 'profile-tickets.mjs', 'crypto-ticket.mjs', 'ebml-strip.mjs'].map(async name =>
-        [name, { type: /** @type {const} */ ('esm'), contents: await readFile(new URL('../src/' + name, import.meta.url), 'utf8') }]));
+      const modules = (await workerModules()).map(({ name, contents }) =>
+        [name, { type: /** @type {const} */ ('esm'), contents }]);
       edge = new Miniflare({ cf: false, workers: [{ config: {
         name: 'mediamanager-proxy', compatibilityDate: '2026-10-01',
         manifest: { mainModule: 'worker.mjs', modules: Object.fromEntries(modules) },
