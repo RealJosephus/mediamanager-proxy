@@ -4,6 +4,11 @@ import { buildSignedProxyUrl, profileSessionDeviceId } from './crypto-ticket.mjs
 export const issuerSuffix = 'mediamanager-proxy/tickets';
 const ttlSeconds = 300;
 const identifier = /^[\w-]{1,128}$/u;
+// Keep in sync with the bundled native playback profiles. Only media reads use these values.
+const playerAgents = {
+  emby: 'Emby/3.5.82 (Linux;Android 13) AndroidXMedia3/1.11.1',
+  jellyfin: 'Jellyfin for Android/2.7.3 (Linux;Android 13) AndroidXMedia3/1.8.0',
+};
 /** @typedef {import('./proxy-handler.mjs').ProxyEnv} Env */
 /** @typedef {{ source: string, userId: string, revision: string, kind?: 'jellyfin' | 'emby' }} Profile */
 
@@ -157,7 +162,8 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
       DeviceId: selected.deviceId, PlaySessionId: selected.playSessionId }).toString();
     const now = env.nowEpochSeconds?.() ?? Math.floor(Date.now() / 1000);
     const endpoint = await buildSignedProxyUrl({ proxyBaseUrl: new URL('.', config.stream).href, upstreamUrl: media.href,
-      upstreamHeaders: auth, profileGrant: grant(profile), mode: 'client-proxy', origin, nowEpochSeconds: now, ttlSeconds,
+      upstreamHeaders: { ...auth, 'User-Agent': playerAgents[profile.kind ?? 'jellyfin'] },
+      profileGrant: grant(profile), mode: 'client-proxy', origin, nowEpochSeconds: now, ttlSeconds,
       signingSecret: env.PROXY_SIGNING_SECRET, sealingSecret: env.PROXY_SEALING_SECRET });
     return Response.json({ endpoint, expiresAtMs: (now + ttlSeconds) * 1000 }, { headers });
   } catch { return reject(502); }

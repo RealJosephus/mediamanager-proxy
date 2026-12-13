@@ -27,6 +27,7 @@ test('profile issuer checks current source permissions and binds finite reads to
   const headers = { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'user-session' };
   let now = 1000, mediaReads = 0, calls = 0, direct = true, canPlay = true, userId = profile.userId, mediaStatus = 206;
   let externalAudio = false, planLimited = false;
+  let playerAgent = 'Jellyfin for Android/2.7.3 (Linux;Android 13) AndroidXMedia3/1.8.0';
   const identityDevices = new Map();
   /** @type {import('../src/proxy-handler.mjs').ProxyEnv} */
   const env = {
@@ -40,6 +41,7 @@ test('profile issuer checks current source permissions and binds finite reads to
       assert.equal(req.headers.get('Cookie'), null);
       calls++;
       const url = new URL(req.url);
+      assert.equal(req.headers.get('User-Agent'), url.pathname === '/emby/Videos/17/stream' ? playerAgent : null);
       if (url.pathname === '/emby/Sessions') {
         const device = url.searchParams.get('DeviceId');
         const token = req.headers.get('X-Emby-Token');
@@ -111,7 +113,9 @@ test('profile issuer checks current source permissions and binds finite reads to
   assert.ok(token);
   const claims = JSON.parse(new TextDecoder().decode(fromBase64Url(token.split('.')[0])));
   assert.ok(claims.sh && claims.su && !claims.url);
-  const read = (range = 'bytes=0-31', from = origin) => worker.fetch(new Request(endpoint, { headers: { Origin: from, Range: range } }), env);
+  const read = (range = 'bytes=0-31', from = origin, address = endpoint) => worker.fetch(new Request(address, {
+    headers: { Origin: from, Range: range, 'User-Agent': 'Browser/1.0' },
+  }), env);
   assert.equal((await read('bytes=0-31', 'https://other.example')).status, 403);
   assert.equal((await read('bytes=0-')).status, 400);
   assert.equal((await read('bytes=0-9000000')).status, 400);
@@ -137,7 +141,11 @@ test('profile issuer checks current source permissions and binds finite reads to
   assert.equal(mediaReads, 3);
 
   env.CLIENT_PROXY_PROFILES = JSON.stringify([{ ...profile, kind: 'emby' }]);
-  assert.equal((await mint()).status, 200);
+  playerAgent = 'Emby/3.5.82 (Linux;Android 13) AndroidXMedia3/1.11.1';
+  mediaStatus = 206;
+  const emby = await mint();
+  assert.equal(emby.status, 200);
+  assert.equal((await read('bytes=0-31', origin, (await emby.json()).endpoint)).status, 206);
   assert.equal((await mint()).status, 200);
   assert.equal((await mint(selection, { ...headers, 'X-Emby-Token': 'other-user-session' })).status, 403);
   assert.notEqual(identityDevices.get('user-session'), identityDevices.get('other-user-session'));

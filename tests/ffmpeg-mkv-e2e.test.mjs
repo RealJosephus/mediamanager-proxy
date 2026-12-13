@@ -85,6 +85,9 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
             MediaStreams: [{ Type: 'Video', Index: 0 }, { Type: 'Audio', Index: 1 }, { Type: 'Audio', Index: 2 }, { Type: 'Subtitle', Index: 3 }] }] })); return;
         }
         if (!req.url.startsWith('/api/Videos/movie/stream?')) { res.writeHead(404).end(); return; }
+        if (req.headers['user-agent'] !== 'Jellyfin for Android/2.7.3 (Linux;Android 13) AndroidXMedia3/1.8.0') {
+          res.writeHead(403).end(); return;
+        }
       }
       const range = req.headers.range;
       res.setHeader('Accept-Ranges', 'bytes');

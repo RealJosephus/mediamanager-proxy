@@ -32,6 +32,8 @@ The media-server operator mounts the ticket issuer at the media API origin. The 
 
 Apply the media API's ingress restrictions to the issuer location. The issuer accepts the account's existing session token on the source-origin POST. Jellyfin identifies the account through `Users/Me`. Emby identifies it through an issuer-owned device session, then supplies its policy through `Users/{Id}`. The issuer checks playback permission, remote access policy, and direct playback of the selected edition using the player's actual codec profile. It constructs the static media route itself. The stream service checks the signed ticket, current profile approval and browser origin on every request, then uses the sealed source token on the approved media route. Authenticated requests and window fetches reject redirects.
 
+The issuer seals a fixed Android 13 player `User-Agent` for upstream media reads. The approved profile's `kind` selects Emby 3.5.82 (Media3 1.11.1) or Jellyfin for Android 2.7.3 (Media3 1.8.0, the default). Browser headers cannot override it. The issuer's API calls and generic storage tickets keep their own headers.
+
 Tickets last five minutes. During playback the player can renew the current stream through its owning slot. To revoke an operator approval, remove its row on **every serving instance** and reload the configuration. Use a new revision if the same profile is later approved again. Removing or rotating the row rejects already issued tickets on their next read. Revoking the source login also revokes access at the media API. An in-flight bounded read can finish.
 
 ## Updating the container runtime
