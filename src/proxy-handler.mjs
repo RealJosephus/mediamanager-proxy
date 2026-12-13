@@ -1,6 +1,6 @@
 // @ts-check
 
-import { confirmsEndOfMedia, exactMediaBody, matchesMediaValidator, mediaRangeLength } from './media-range.mjs';
+import { confirmsEndOfMedia, exactMediaBody, matchesMediaValidator, mediaModificationDate, mediaRangeLength } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
@@ -19,6 +19,7 @@ const EXPOSED_CORS_HEADERS = [
   'X-Stream-Window-Range',
   'X-Stream-Window-Layout',
   'X-Stream-Source-ETag',
+  'X-Stream-Source-Last-Modified',
 ].join(', ');
 
 const FORBIDDEN_UPSTREAM_HEADER_NAMES = new Set([
@@ -358,7 +359,8 @@ export function createProxyFetchHandler() {
     if (upstreamRes.status === 416 && !clientRange?.includes(',')) {
       // Upstream error documents can include private storage details. Keep only the verified length.
       await upstreamRes.body?.cancel();
-      if (!confirmsEndOfMedia(upstreamHeaders.get('Range'), upstreamRes.headers) || windowBounds)
+      if (windowBounds || !matchesMediaValidator(clientIfRange, upstreamRes.headers)
+        || !confirmsEndOfMedia(upstreamHeaders.get('Range'), upstreamRes.headers))
         return new Response(null, { status: 502, headers: corsHeaders });
       outHeaders.set('Content-Range', /** @type {string} */ (contentRange));
       outHeaders.delete('Content-Type');
@@ -382,7 +384,7 @@ export function createProxyFetchHandler() {
     }
     if ((upstreamRes.status === 206 && !multipart) || bounds && upstreamRes.ok) {
       rangeLength = mediaRangeLength(upstreamHeaders.get('Range'), clientIfRange, upstreamRes.headers,
-        { exact: !!windowBounds, requireTotal: !!ticket.profileGrant });
+        { exact: !!windowBounds, requireTotal: !!ticket.profileGrant || !!windowBounds });
       if (upstreamRes.status !== 206 || rangeLength === undefined || (request.method !== 'HEAD' && !upstreamRes.body)) {
         await upstreamRes.body?.cancel();
         return new Response('Upstream did not serve the requested byte window.', { status: 502, headers: corsHeaders });
@@ -416,6 +418,8 @@ export function createProxyFetchHandler() {
     // Raw byte offsets and validators describe the upstream representation only.
     const sourceTag = outHeaders.get('ETag');
     if (windowBounds && sourceTag) outHeaders.set('X-Stream-Source-ETag', sourceTag);
+    const modified = mediaModificationDate(outHeaders.get('Last-Modified'));
+    if (windowBounds && modified) outHeaders.set('X-Stream-Source-Last-Modified', modified);
     outHeaders.delete('Accept-Ranges');
     outHeaders.delete('ETag');
     outHeaders.delete('Last-Modified');

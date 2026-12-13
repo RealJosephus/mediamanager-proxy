@@ -2,6 +2,13 @@
 
 const byteRequest = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/iu;
 
+/** @param {unknown} value */
+export function mediaModificationDate(value) {
+  if (typeof value !== 'string') return;
+  const date = new Date(value);
+  if (Number.isFinite(date.getTime()) && date.toUTCString() === value) return value;
+}
+
 /**
  * @param {string | null | undefined} validator
  * @param {Headers} headers
@@ -9,9 +16,7 @@ const byteRequest = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/iu;
 export function matchesMediaValidator(validator, headers) {
   if (validator == null) return true;
   if (/^"[\x21\x23-\x7e\x80-\xff]*"$/u.test(validator)) return headers.get('ETag') === validator;
-  if (headers.get('Last-Modified') !== validator) return false;
-  const date = new Date(validator);
-  return Number.isFinite(date.getTime()) && date.toUTCString() === validator;
+  return mediaModificationDate(headers.get('Last-Modified')) === validator;
 }
 
 /**

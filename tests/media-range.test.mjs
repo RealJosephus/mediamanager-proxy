@@ -49,6 +49,14 @@ test('accept only consistent unsatisfied media ranges and discard upstream diagn
       assert.equal(result.headers.get('Content-Length'), null);
       assert.equal(await result.text(), '');
     }
+    for (const tag of ['"current"', '"previous"', '']) {
+      const result = await handle(new Request(address, { method, headers: { Range: 'bytes=16-', 'If-Range': '"current"' } }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(null, { status: 416, headers: { 'Content-Range': 'bytes */16', ETag: tag } }),
+      });
+      assert.equal(result.status, tag === '"current"' ? 416 : 502);
+      assert.equal(result.headers.has('Content-Range'), result.status === 416);
+    }
   }
 });
 

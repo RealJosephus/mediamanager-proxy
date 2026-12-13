@@ -86,6 +86,8 @@ export declare function isPrivateOrLoopbackHost(hostname: string): boolean;
 export declare function parseKeepTracksParam(raw: string | null | undefined): number[] | undefined;
 export declare function createProxyFetchHandler(): (request: Request, env: ProxyEnv) => Promise<Response>;
 
+export declare function matchesMediaValidator(validator: string | null | undefined, headers: Headers): boolean;
+export declare function mediaModificationDate(value: unknown): string | undefined;
 export declare function mediaRangeLength(requested: string | null | undefined, validator: string | null | undefined,
   headers: Headers, options?: { exact?: boolean; requireTotal?: boolean }): bigint | undefined;
 export declare function exactMediaBody(body: ReadableStream<Uint8Array>, length: bigint): ReadableStream<Uint8Array>;

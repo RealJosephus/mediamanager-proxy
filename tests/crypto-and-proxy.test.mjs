@@ -246,6 +246,7 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
               'Content-Length': String(slice.byteLength),
               'Content-Range': `bytes ${s}-${e}/${clusterBytes.byteLength}`,
               ETag: '"mkv-v1"',
+              'Last-Modified': 'Sun, 06 Nov 1994 08:49:37 GMT',
             },
           });
         }
@@ -319,6 +320,9 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(stripRes.status, 200);
   assert.equal(stripRes.headers.get('X-Stream-Strip-Mode'), 'redirect-proxy');
   assert.equal(stripRes.headers.get('X-Stream-Source-ETag'), '"mkv-v1"');
+  assert.equal(stripRes.headers.get('X-Stream-Source-Last-Modified'), 'Sun, 06 Nov 1994 08:49:37 GMT');
+  assert.equal(stripRes.headers.has('Last-Modified'), false);
+  assert.ok(stripRes.headers.get('Access-Control-Expose-Headers')?.includes('X-Stream-Source-Last-Modified'));
   assert.ok(stripRes.headers.get('Access-Control-Expose-Headers')?.includes('X-Stream-Source-ETag'));
   assert.equal(stripRes.headers.get('X-Stream-Raw-Bytes'), String(clusterBytes.byteLength));
   assert.equal(stripRes.headers.get('X-Stream-Window-Range'), `bytes 0-${clusterBytes.byteLength - 1}/${clusterBytes.byteLength}`);
@@ -358,7 +362,11 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   }
 
   for (const method of ['GET', 'HEAD']) {
-    for (const tag of ['"previous-edition"', 'W/"mkv-v1"']) {
+    const dateRead = await worker.fetch(new Request(winUrl.href, { method, headers: { 'If-Range': 'Sun, 06 Nov 1994 08:49:37 GMT' } }), env);
+    assert.equal(dateRead.status, 200);
+    assert.equal(dateRead.headers.get('X-Stream-Source-Last-Modified'), 'Sun, 06 Nov 1994 08:49:37 GMT');
+    await dateRead.arrayBuffer();
+    for (const tag of ['"previous-edition"', 'W/"mkv-v1"', 'Sun, 06 Nov 1994 08:49:38 GMT']) {
       const stale = await worker.fetch(new Request(winUrl.href, { method, headers: { 'If-Range': tag } }), env);
       assert.equal(stale.status, 502);
       assert.equal(stale.headers.has('X-Stream-Window-Range'), false);
