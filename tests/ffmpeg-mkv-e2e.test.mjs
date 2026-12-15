@@ -42,10 +42,15 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
   const workDir = await mkdtemp(join(tmpdir(), 'mm-proxy-mkv-'));
   const sourceMkv = join(workDir, 'multi-track.mkv');
   const subsSrt = join(workDir, 'subs.srt');
+  const attachment = join(workDir, 'subset.ttf');
   const strippedMkv = join(workDir, 'stripped.mkv');
   const switchedMkv = join(workDir, 'stitched-switched.mkv');
 
   try {
+    // Font payloads are opaque to the proxy. Include block-like bytes to make
+    // accidental parsing or filtering inside FileData observable.
+    const font = Buffer.concat([Buffer.from('subset-fixture'), Buffer.alloc(65536, 0xa3), Buffer.from([0xa0, 0x84, 0x83, 0, 0, 0])]);
+    await writeFile(attachment, font);
     await writeFile(
       subsSrt,
       '1\n00:00:00,200 --> 00:00:01,800\nFirst subtitle cue\n\n2\n00:00:02,000 --> 00:00:03,500\nSecond subtitle cue\n',
@@ -68,10 +73,13 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       '-c:a:0', 'flac',
       '-c:a:1', 'pcm_s24le', '-ac:a:1', '6',
       '-c:s:0', 'srt',
+      '-attach', attachment, '-metadata:s:t:0', 'mimetype=font/ttf',
       sourceMkv,
     ]);
 
     const sourceBytes = new Uint8Array(await readFile(sourceMkv));
+    const fontOffset = Buffer.from(sourceBytes).indexOf(font);
+    assert.ok(fontOffset > 0);
     assert.ok(sourceBytes.byteLength > 200_000, 'Expected bulky multi-track Matroska fixture');
 
     const originServer = createServer((req, res) => {
@@ -149,6 +157,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       assert.equal(res.headers.get('X-Stream-Raw-Bytes'), String(sourceBytes.byteLength));
 
       const strippedBytes = new Uint8Array(await res.arrayBuffer());
+      assert.ok(Buffer.from(strippedBytes).includes(font), 'Full stream must preserve the attachment verbatim');
       const savedRatio = 1 - strippedBytes.byteLength / sourceBytes.byteLength;
       assert.ok(
         savedRatio > 0.5,
@@ -228,6 +237,14 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       });
       assert.equal(issued.status, 200);
       const { endpoint } = /** @type {{endpoint: string}} */ (await issued.json());
+      const last = fontOffset + font.length - 1;
+      const fontRead = { headers: { Origin: playerOrigin, Range: `bytes=${fontOffset}-${last}`, 'If-Range': '"origin-mkv"' } };
+      for (const response of [await fetch(signedUrl, fontRead), await edge.dispatchFetch(endpoint, fontRead)]) {
+        assert.equal(response.status, 206);
+        assert.equal(response.headers.get('Content-Range'), `bytes ${fontOffset}-${last}/${sourceBytes.length}`);
+        assert.equal(response.headers.get('X-Stream-Stripped-Bytes'), '0');
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), font);
+      }
       /** @param {number} start @param {number} end */
       async function fetchRaw(start, end) {
         const reply = await fetch(signedUrl, { headers: { Range: `bytes=${start}-${end - 1}` } });
@@ -288,6 +305,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       }
       if (next < sourceBytes.byteLength) parts.push(await fetchRaw(next, sourceBytes.byteLength));
       const stitched = concatUint8Arrays(parts, parts.reduce((size, part) => size + part.byteLength, 0));
+      assert.ok(Buffer.from(stitched).includes(font), 'Changing audio tracks must preserve attachments');
       await writeFile(switchedMkv, stitched);
 
       await execFileAsync('ffmpeg', [
