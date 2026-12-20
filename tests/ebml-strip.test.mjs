@@ -164,6 +164,68 @@ test('a sparse window bounds an unknown-size Cluster only at complete element bo
   }
 });
 
+/** @param {Uint8Array} bytes @param {number} step @param {boolean} preserveOffsets */
+async function windowResponse(bytes, step, preserveOffsets) {
+  const { stream } = createMatroskaStripStream({ keepTracks: [1], windowLength: bytes.length, preserveOffsets });
+  let at = 0;
+  const source = new ReadableStream({
+    pull(controller) {
+      if (at >= bytes.length) controller.close();
+      else { controller.enqueue(bytes.subarray(at, at + step)); at += step; }
+    },
+  });
+  return new Uint8Array(await new Response(source.pipeThrough(stream)).arrayBuffer());
+}
+
+test('both layouts reject malformed or ambiguous Clusters even when the broken block is removed', async () => {
+  const video = makeSimpleBlock(1, 0, 12, 0x11);
+  const cluster = makeCluster(0, [video]);
+  const block = makeElement([0xa1], Uint8Array.of(0x82, 0, 0, 0, 66));
+  const group = (/** @type {Uint8Array} */ content) => makeElement([0xa0], content);
+  const invalid = [
+    cluster.subarray(0, -1), concatUint8Arrays([cluster, cluster], cluster.length * 2),
+    makeElement([0x1f, 0x43, 0xb6, 0x75], video),
+    ...[Uint8Array.of(0xa3), Uint8Array.of(0xa3, 0x84, 0x80, 0, 0, 0), Uint8Array.of(0xa3, 0x88, 0x82),
+      makeElement([0xe7], Uint8Array.of(0)), makeElement([0x1c, 0x53, 0xbb, 0x6b], Uint8Array.of(0)),
+      group(new Uint8Array()), group(block.subarray(0, -1)), group(concatUint8Arrays([block, block], 2 * block.length)),
+      group(makeElement([0xa1], Uint8Array.of(0x82, 0))), group(Uint8Array.of(...block, 0x9b, 0x84, 0)),
+      group(makeElement([0xec], new Uint8Array(12)))].map(child => makeCluster(0, [video, child])),
+  ];
+  for (const bytes of invalid) for (const step of [1, bytes.length]) for (const sparse of [false, true]) {
+    await assert.rejects(windowResponse(bytes, step, sparse), /Cluster/);
+  }
+  const unknown = cluster.slice();
+  unknown[4] = 0xff;
+  await assert.rejects(windowResponse(unknown, 1, false), /Cluster/);
+  assert.deepEqual(await windowResponse(unknown, 1, true), await windowResponse(cluster, 1, true));
+});
+
+test('BlockGroup frames stream without copying and retain trailing metadata only with their selected track', async () => {
+  const prefix = makeElement([0xec], new Uint8Array(361).fill(3));
+  const suffix = makeElement([0x9b], Uint8Array.of(1));
+  const group = (/** @type {number} */ track) => {
+    const body = new Uint8Array(131072).fill(0xa1);
+    body.set([0x40, track, 0, 0, 0]);
+    const block = makeElement([0xa1], body);
+    return makeElement([0xa0], concatUint8Arrays([prefix, block, suffix], prefix.length + block.length + suffix.length));
+  };
+  const selected = group(1), other = group(2);
+  const bytes = makeCluster(0, [other, selected]);
+  for (const sparse of [true, false]) {
+    const parser = new MatroskaClusterStripper([1], bytes.length, sparse);
+    /** @type {Uint8Array[]} */
+    const slices = [];
+    parser.push(bytes, part => slices.push(part));
+    parser.finish();
+    assert.ok(slices.some(part => part.length > 130000 && part.buffer === bytes.buffer));
+    assert.equal(parser.stats().strippedBytes, other.length);
+    const expected = concatUint8Arrays(slices, parser.stats().retainedBytes);
+    assert.deepEqual(expected.slice(-selected.length), selected);
+    assert.equal(expected.length, 12 + 4 + selected.length + (sparse ? 6 : 0));
+    assert.deepEqual(await windowResponse(bytes, 47, sparse), expected);
+  }
+});
+
 test('rejects empty keepTracks configuration', () => {
   assert.throws(() => new MatroskaClusterStripper([]), /keepTracks/);
 });

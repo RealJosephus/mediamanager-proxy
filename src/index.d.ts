@@ -9,7 +9,7 @@ export interface MatroskaStripStats {
 }
 
 export declare class MatroskaClusterStripper {
-  constructor(keepTracks: Iterable<number>, sparseLength?: number);
+  constructor(keepTracks: Iterable<number>, windowLength?: number, preserveOffsets?: boolean);
   finish(): void;
   stats(): MatroskaStripStats;
   push(chunk: Uint8Array, emit: (slice: Uint8Array) => void): void;

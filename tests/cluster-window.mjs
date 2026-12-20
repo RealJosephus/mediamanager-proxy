@@ -100,7 +100,7 @@ export function bluRayWindow() {
  * @param {boolean} [preserveOffsets]
  */
 export function runWindow(windowBuf, preserveOffsets = false) {
-  const stripper = new MatroskaClusterStripper([1, 2], preserveOffsets ? windowBuf.byteLength : undefined);
+  const stripper = new MatroskaClusterStripper([1, 2], windowBuf.byteLength, preserveOffsets);
   let emitted = 0;
   for (let offset = 0; offset < windowBuf.byteLength; offset += 64 * 1024) {
     stripper.push(windowBuf.subarray(offset, offset + 64 * 1024), chunk => { emitted += chunk.byteLength; });

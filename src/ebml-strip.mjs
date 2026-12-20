@@ -104,48 +104,54 @@ function tryReadVintValue(buf, offset, available, allowUnknown, maxWidth = 8) {
  * @property {number[]} strippedTrackNumbers
  */
 
-const STATE_TOP_HEADER = 0;
-const STATE_TOP_PASSTHROUGH = 1;
-const STATE_CLUSTER_CHILD_HEADER = 2;
-const STATE_CLUSTER_BUFFER_META = 3;
-const STATE_CLUSTER_PASSTHROUGH = 4;
-const STATE_CLUSTER_SKIP = 5;
-const STATE_SIMPLE_BLOCK_TRACK = 6;
-const STATE_BLOCK_GROUP_PROBE = 7;
-
-const MAX_BLOCK_GROUP_PROBE_BYTES = 65536;
+// Only headers and metadata that precede a track decision may span input
+// chunks in memory. An undecidable window must fall back to the original file.
+const prefixLimit = 64 * 1024;
+class Prefix {
+  #bytes = new Uint8Array(0);
+  length = 0;
+  /** @param {Uint8Array} part */
+  append(part) {
+    const end = this.length + part.length;
+    if (end > prefixLimit) throw Error('Matroska Cluster metadata exceeds the track probe budget.');
+    if (end > this.#bytes.length) {
+      const next = new Uint8Array(Math.min(prefixLimit, Math.max(end, 64, 2 * this.#bytes.length)));
+      next.set(this.#bytes);
+      this.#bytes = next;
+    }
+    this.#bytes.set(part, this.length);
+    this.length = end;
+  }
+  take() {
+    const bytes = this.#bytes.subarray(0, this.length);
+    this.clear();
+    return bytes;
+  }
+  clear() { this.length = 0; this.#bytes = new Uint8Array(0); }
+}
 
 export class MatroskaClusterStripper {
   /** @type {ReadonlySet<number>} */
   #keepTracks;
   /** @type {number | undefined} */
-  #sparseLength;
+  #windowLength;
+  #sparse;
   #pendingGap = 0;
-  #state = STATE_TOP_HEADER;
-  /** @type {Uint8Array} */
-  #scratch = new Uint8Array(64);
+  // EBML ID, length and optional block track VINT.
+  #scratch = new Uint8Array(4 + 8 + 8);
   #scratchLen = 0;
-
-  #remainingTop = 0;
-  #clusterRemaining = 0;
-  #clusterRawHeaderBytes = 0;
-  #clusterHeaderEmitted = false;
-  /** @type {Uint8Array[]} */
-  #clusterPrefix = [];
-  #clusterPrefixBytes = 0;
-
-  #childRemaining = 0;
-  /** @type {Uint8Array | null} */
-  #pendingElementHeader = null;
-  /** @type {Uint8Array[]} */
-  #metaChunks = [];
-
-  /** @type {Uint8Array[]} */
-  #groupProbeChunks = [];
-  #groupProbeLen = 0;
-  #groupProbeCursor = 0;
-
-  #rawBytes = 0;
+  #position = 0;
+  #payloadEnd = 0;
+  /** @type {boolean | Prefix} */
+  #destination = false;
+  #clusterEnd = 0;
+  #clusterHeaderBytes = 0;
+  #clusterPrefix = new Prefix();
+  #timestamp = false;
+  #groupEnd = 0;
+  #groupPrefix = new Prefix();
+  /** @type {boolean | undefined} */
+  #groupKeep;
   #retainedBytes = 0;
   #strippedBytes = 0;
   #retainedBlocks = 0;
@@ -156,526 +162,206 @@ export class MatroskaClusterStripper {
 
   /**
    * @param {Iterable<number>} keepTracks
-   * @param {number} [sparseLength] Exact byte size of a single indexed Cluster.
+   * @param {number} [windowLength] Exact byte size of one indexed Cluster.
+   * @param {boolean} [preserveOffsets]
    */
-  constructor(keepTracks, sparseLength) {
-    if (sparseLength !== undefined && (!Number.isSafeInteger(sparseLength) || sparseLength < 5 || sparseLength > 128 * 1024 * 1024)) {
-      throw new Error('Invalid sparse Cluster length.');
+  constructor(keepTracks, windowLength, preserveOffsets = windowLength !== undefined) {
+    if (windowLength !== undefined && (!Number.isSafeInteger(windowLength) || windowLength < 5 || windowLength > 128 * 1024 * 1024)) {
+      throw Error('Invalid Cluster length.');
     }
-    this.#sparseLength = sparseLength;
-    const set = new Set(Array.from(keepTracks, n => Number(n)).filter(n => Number.isInteger(n) && n > 0));
-    if (set.size === 0) {
-      throw new Error('keepTracks must include at least one positive integer Matroska track number.');
-    }
-    this.#keepTracks = set;
+    if (preserveOffsets && windowLength === undefined) throw Error('Sparse output requires a Cluster window.');
+    this.#windowLength = windowLength;
+    this.#sparse = preserveOffsets;
+    this.#keepTracks = new Set(Array.from(keepTracks, Number).filter(n => Number.isSafeInteger(n) && n > 0));
+    if (!this.#keepTracks.size) throw Error('keepTracks must include at least one positive integer Matroska track number.');
   }
 
   finish() {
-    if (this.#sparseLength !== undefined && (this.#rawBytes !== this.#sparseLength || this.#clustersEmitted !== 1
-      || this.#state !== STATE_TOP_HEADER || this.#scratchLen || this.#pendingGap)) {
-      throw new Error('Incomplete sparse Matroska Cluster.');
+    if (this.#scratchLen || this.#payloadEnd > this.#position || this.#groupEnd
+      || this.#clusterEnd && this.#clusterEnd !== Infinity
+      || this.#windowLength !== undefined && (this.#position !== this.#windowLength || this.#clustersEmitted !== 1)) {
+      throw Error('Incomplete Matroska Cluster.');
     }
+    if (this.#clusterEnd === Infinity) this.#closeCluster();
   }
 
   /** @returns {MatroskaStripStats} */
   stats() {
     return {
-      rawBytes: this.#rawBytes,
-      retainedBytes: this.#retainedBytes,
-      strippedBytes: this.#strippedBytes,
-      retainedBlocks: this.#retainedBlocks,
-      strippedBlocks: this.#strippedBlocks,
-      clustersEmitted: this.#clustersEmitted,
+      rawBytes: this.#position + this.#scratchLen, retainedBytes: this.#retainedBytes, strippedBytes: this.#strippedBytes,
+      retainedBlocks: this.#retainedBlocks, strippedBlocks: this.#strippedBlocks, clustersEmitted: this.#clustersEmitted,
       strippedTrackNumbers: [...this.#strippedTrackSet].sort((a, b) => a - b),
     };
   }
 
-  /**
-   * @param {Uint8Array} chunk
-   * @param {(slice: Uint8Array) => void} emit
-   */
-  push(chunk, emit) {
-    if (!chunk || chunk.byteLength === 0) return;
-    this.#rawBytes += chunk.byteLength;
-    let offset = 0;
-    const end = chunk.byteLength;
+  #closeCluster() {
+    if (this.#windowLength !== undefined && !this.#timestamp) throw Error('Missing Cluster timestamp.');
+    // Suppress blockless Clusters in a continuous stream. Indexed responses
+    // always retain their timestamp, even if all media blocks were removed.
+    this.#strippedBytes += this.#clusterHeaderBytes + this.#clusterPrefix.length;
+    this.#clusterPrefix.clear();
+    this.#clusterHeaderBytes = this.#clusterEnd = 0;
+    this.#timestamp = false;
+  }
 
-    // A Cluster-level Void carries the original size of a contiguous gap, including
-    // its element headers. Nested Voids in retained BlockGroups stay opaque.
+  /** @param {Uint8Array} bytes @param {number} at */
+  #header(bytes, at) {
+    const available = bytes.length - at;
+    const id = tryReadEbmlId(bytes, at, available);
+    if (!id) return;
+    const size = tryReadVintValue(bytes, at + id.width, available - id.width, true);
+    if (!size) return;
+    let length = id.width + size.width;
+    const end = this.#position + length + size.value;
+    let track;
+    if (this.#groupEnd ? id.id === ID_BLOCK : this.#clusterEnd && id.id === ID_SIMPLE_BLOCK) {
+      const number = tryReadVintValue(bytes, at + length, available - length, false);
+      if (!number) return;
+      track = number.value;
+      length += number.width;
+      if (!Number.isSafeInteger(track) || !track || this.#position + length + 3 > end) throw Error('Invalid Cluster block header.');
+    }
+    return { id: id.id, end, length, track };
+  }
+
+  /** @param {Uint8Array} chunk @param {(slice: Uint8Array) => void} emit */
+  push(chunk, emit) {
+    if (this.#windowLength !== undefined && this.#position + this.#scratchLen + chunk.length > this.#windowLength) {
+      throw Error('The Matroska Cluster window exceeded its declared length.');
+    }
     const flushGap = () => {
-      if (!this.#pendingGap) return;
       const gap = this.#pendingGap;
+      if (!gap) return;
       this.#pendingGap = 0;
       this.#retainedBytes += 6;
       emit(Uint8Array.of(ID_VOID, 0x84, gap >>> 24, gap >>> 16, gap >>> 8, gap));
     };
-
-    const omit = (/** @type {number} */ size) => {
-      this.#strippedBytes += size;
-      if (this.#sparseLength !== undefined) this.#pendingGap += size;
-    };
-
-    const output = (/** @type {Uint8Array} */ bytes) => {
-      if (bytes.byteLength === 0) return;
+    /** @param {Uint8Array} part */
+    const output = part => {
+      if (!part.length) return;
       if (this.#pendingGap) flushGap();
-      this.#retainedBytes += bytes.byteLength;
-      emit(bytes);
+      this.#retainedBytes += part.length;
+      emit(part);
     };
-
-    const ensureClusterEmitted = () => {
-      if (this.#clusterHeaderEmitted) return;
-      this.#clusterHeaderEmitted = true;
+    const openCluster = () => {
+      if (!this.#clusterHeaderBytes) return;
+      this.#clusterHeaderBytes = 0;
       this.#clustersEmitted++;
       output(CLUSTER_UNKNOWN_HEADER);
-      for (const piece of this.#clusterPrefix) output(piece);
-      this.#clusterPrefix.length = 0;
-      this.#clusterPrefixBytes = 0;
+      if (this.#clusterPrefix.length) output(this.#clusterPrefix.take());
+    };
+    /** @param {Uint8Array} part */
+    const write = part => {
+      if (this.#destination === true) output(part);
+      else if (this.#destination) this.#destination.append(part);
+    };
+    /** @param {number} length */
+    const omit = length => {
+      this.#strippedBytes += length;
+      if (this.#sparse) this.#pendingGap += length;
     };
 
-    const finishClusterIfDone = () => {
-      if (this.#clusterRemaining > 0) return false;
-      if (this.#pendingGap) flushGap();
-      if (!this.#clusterHeaderEmitted) {
-        this.#strippedBytes += this.#clusterRawHeaderBytes + this.#clusterPrefixBytes;
-      }
-      this.#clusterPrefix.length = 0;
-      this.#clusterPrefixBytes = 0;
-      this.#clusterHeaderEmitted = false;
-      this.#clusterRawHeaderBytes = 0;
-      this.#state = STATE_TOP_HEADER;
-      return true;
-    };
-
-    /**
-     * Pull bytes into #scratch until `needed` bytes are present or chunk is exhausted.
-     * Returns number of bytes copied from chunk.
-     * @param {number} needed
-     */
-    const fillScratch = (needed) => {
-      if (this.#scratchLen >= needed || offset >= end) return;
-      if (needed > this.#scratch.byteLength) {
-        const grown = new Uint8Array(Math.max(needed, this.#scratch.byteLength * 2));
-        grown.set(this.#scratch.subarray(0, this.#scratchLen), 0);
-        this.#scratch = grown;
-      }
-      const take = Math.min(needed - this.#scratchLen, end - offset);
-      this.#scratch.set(chunk.subarray(offset, offset + take), this.#scratchLen);
-      this.#scratchLen += take;
-      offset += take;
-    };
-
-    /**
-     * Consume `count` bytes from the front of #scratch.
-     * @param {number} count
-     */
-    const shiftScratch = (count) => {
-      const taken = this.#scratch.slice(0, count);
-      const rest = this.#scratchLen - count;
-      if (rest > 0) {
-        this.#scratch.copyWithin(0, count, this.#scratchLen);
-      }
-      this.#scratchLen = rest;
-      return taken;
-    };
-
-    while (offset < end || this.#scratchLen > 0) {
-      if (this.#state === STATE_TOP_PASSTHROUGH) {
-        if (this.#scratchLen > 0) {
-          const take = Math.min(this.#scratchLen, this.#remainingTop);
-          output(shiftScratch(take));
-          this.#remainingTop -= take;
-          if (this.#remainingTop === 0) this.#state = STATE_TOP_HEADER;
-          continue;
-        }
-        const take = Math.min(end - offset, this.#remainingTop);
-        output(chunk.subarray(offset, offset + take));
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (this.#position < this.#payloadEnd) {
+        const take = Math.min(chunk.length - offset, this.#payloadEnd - this.#position);
+        if (this.#destination) write(chunk.subarray(offset, offset + take));
         offset += take;
-        this.#remainingTop -= take;
-        if (this.#remainingTop === 0) this.#state = STATE_TOP_HEADER;
-        continue;
-      }
-
-      if (this.#state === STATE_CLUSTER_PASSTHROUGH) {
-        if (this.#scratchLen > 0) {
-          const take = Math.min(this.#scratchLen, this.#childRemaining);
-          output(shiftScratch(take));
-          this.#childRemaining -= take;
-          this.#clusterRemaining -= take;
-          if (this.#childRemaining === 0) {
-            if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
+        this.#position += take;
+      } else {
+        const carried = this.#scratchLen;
+        const source = carried ? this.#scratch : chunk;
+        const at = carried ? 0 : offset;
+        if (carried) {
+          const take = Math.min(chunk.length - offset, source.length - carried);
+          source.set(chunk.subarray(offset, offset + take), carried);
+          this.#scratchLen += take;
+        }
+        const field = this.#header(carried ? source.subarray(0, this.#scratchLen) : source, at);
+        if (!field) {
+          if (!carried) {
+            this.#scratch.set(chunk.subarray(offset));
+            this.#scratchLen = chunk.length - offset;
           }
-          continue;
+          return;
         }
-        const take = Math.min(end - offset, this.#childRemaining);
-        output(chunk.subarray(offset, offset + take));
-        offset += take;
-        this.#childRemaining -= take;
-        this.#clusterRemaining -= take;
-        if (this.#childRemaining === 0) {
-          if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
-        }
-        continue;
-      }
-
-      if (this.#state === STATE_CLUSTER_SKIP) {
-        if (this.#scratchLen > 0) {
-          const take = Math.min(this.#scratchLen, this.#childRemaining);
-          shiftScratch(take);
-          this.#childRemaining -= take;
-          this.#clusterRemaining -= take;
-          if (this.#childRemaining === 0) {
-            if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
+        const { id, length, track } = field;
+        let { end } = field;
+        // Never expose mutable header scratch to a queued stream consumer.
+        const header = carried ? this.#scratch.slice(0, length) : chunk.subarray(offset, offset + length);
+        offset += length - carried;
+        this.#scratchLen = 0;
+        const start = this.#position;
+        this.#position += length;
+        if (!this.#groupEnd && this.#clusterEnd === Infinity && TOP_LEVEL_4BYTE_IDS.has(id)) this.#closeCluster();
+        if (!this.#clusterEnd) {
+          if (this.#windowLength !== undefined) {
+            if (end === Infinity && this.#sparse) end = this.#windowLength;
+            if (start || id !== ID_CLUSTER || end !== this.#windowLength) throw Error('Expected one complete Matroska Cluster.');
           }
-          continue;
-        }
-        const take = Math.min(end - offset, this.#childRemaining);
-        offset += take;
-        this.#childRemaining -= take;
-        this.#clusterRemaining -= take;
-        if (this.#childRemaining === 0) {
-          if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
-        }
-        continue;
-      }
-
-      if (this.#state === STATE_CLUSTER_BUFFER_META) {
-        if (this.#scratchLen > 0) {
-          const take = Math.min(this.#scratchLen, this.#childRemaining);
-          const part = shiftScratch(take);
-          this.#metaChunks.push(part);
-          this.#childRemaining -= take;
-          this.#clusterRemaining -= take;
-        } else if (offset < end) {
-          const take = Math.min(end - offset, this.#childRemaining);
-          this.#metaChunks.push(chunk.slice(offset, offset + take));
-          offset += take;
-          this.#childRemaining -= take;
-          this.#clusterRemaining -= take;
-        }
-        if (this.#childRemaining === 0) {
-          if (this.#clusterHeaderEmitted) {
-            if (this.#pendingElementHeader) output(this.#pendingElementHeader);
-            for (const m of this.#metaChunks) output(m);
+          if (id === ID_SEGMENT) output(SEGMENT_UNKNOWN_HEADER);
+          else if (id === ID_CLUSTER) {
+            this.#clusterEnd = end;
+            this.#clusterHeaderBytes = length;
+            if (this.#windowLength !== undefined) openCluster();
           } else {
-            if (this.#pendingElementHeader) {
-              this.#clusterPrefix.push(this.#pendingElementHeader);
-              this.#clusterPrefixBytes += this.#pendingElementHeader.byteLength;
-            }
-            for (const m of this.#metaChunks) {
-              this.#clusterPrefix.push(m);
-              this.#clusterPrefixBytes += m.byteLength;
-            }
-          }
-          this.#pendingElementHeader = null;
-          this.#metaChunks.length = 0;
-          if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
-        } else if (offset >= end && this.#scratchLen === 0) {
-          break;
-        }
-        continue;
-      }
-
-      if (this.#state === STATE_TOP_HEADER) {
-        fillScratch(12);
-        const idParsed = tryReadEbmlId(this.#scratch, 0, this.#scratchLen, 4);
-        if (!idParsed) break;
-        const sizeParsed = tryReadVintValue(this.#scratch, idParsed.width, this.#scratchLen - idParsed.width, true, 8);
-        if (!sizeParsed) {
-          if (offset < end) {
-            fillScratch(idParsed.width + 8);
-            continue;
-          }
-          break;
-        }
-        const headerTotal = idParsed.width + sizeParsed.width;
-        const rawHeader = shiftScratch(headerTotal);
-
-        if (this.#sparseLength !== undefined && (idParsed.id !== ID_CLUSTER || this.#clustersEmitted
-          || headerTotal >= this.#sparseLength || !sizeParsed.unknown && headerTotal + sizeParsed.value !== this.#sparseLength)) {
-          throw new Error('Expected one complete Matroska Cluster.');
-        }
-        if (idParsed.id === ID_SEGMENT) {
-          output(SEGMENT_UNKNOWN_HEADER);
-          continue;
-        }
-        if (idParsed.id === ID_CLUSTER) {
-          // A closed sparse request can bound an unknown-size Cluster. Inspect
-          // child boundaries below so a missing index entry cannot hide a sibling.
-          this.#clusterRemaining = sizeParsed.unknown && this.#sparseLength !== undefined
-            ? this.#sparseLength - headerTotal : sizeParsed.value;
-          this.#clusterRawHeaderBytes = headerTotal;
-          this.#clusterHeaderEmitted = false;
-          this.#clusterPrefix.length = 0;
-          this.#clusterPrefixBytes = 0;
-          if (this.#sparseLength !== undefined) ensureClusterEmitted();
-          if (this.#clusterRemaining === 0) {
-            finishClusterIfDone();
-            continue;
-          }
-          this.#state = STATE_CLUSTER_CHILD_HEADER;
-          continue;
-        }
-        output(rawHeader);
-        if (sizeParsed.value > 0) {
-          this.#remainingTop = sizeParsed.value;
-          this.#state = STATE_TOP_PASSTHROUGH;
-        }
-        continue;
-      }
-
-      if (this.#state === STATE_CLUSTER_CHILD_HEADER) {
-        if (finishClusterIfDone()) continue;
-        const maxNeeded = Number.isFinite(this.#clusterRemaining) ? Math.min(12, this.#clusterRemaining) : 12;
-        fillScratch(maxNeeded);
-        if (this.#scratchLen === 0) break;
-
-        if (!Number.isFinite(this.#clusterRemaining)) {
-          if (this.#scratchLen < 4 && offset >= end && vintWidth(this.#scratch[0]) === 4) break;
-          if (this.#scratchLen >= 4) {
-            const peek4 = ((this.#scratch[0] * 256 + this.#scratch[1]) * 256 + this.#scratch[2]) * 256 + this.#scratch[3];
-            if (TOP_LEVEL_4BYTE_IDS.has(peek4)) {
-              this.#clusterRemaining = 0;
-              finishClusterIfDone();
-              continue;
-            }
-          }
-        }
-
-        const idParsed = tryReadEbmlId(this.#scratch, 0, this.#scratchLen, 4);
-        if (this.#sparseLength !== undefined && (vintWidth(this.#scratch[0]) >= this.#clusterRemaining
-          || idParsed && this.#scratchLen > idParsed.width
-            && idParsed.width + vintWidth(this.#scratch[idParsed.width]) > this.#clusterRemaining)) {
-          throw new Error('Truncated Cluster element header.');
-        }
-        if (!idParsed) break;
-        if (this.#sparseLength !== undefined && TOP_LEVEL_4BYTE_IDS.has(idParsed.id)) {
-          throw new Error('Sparse Cluster window crosses a Segment element boundary.');
-        }
-        const sizeParsed = tryReadVintValue(this.#scratch, idParsed.width, this.#scratchLen - idParsed.width, true, 8);
-        if (!sizeParsed) {
-          if (offset < end) {
-            fillScratch(idParsed.width + 8);
-            continue;
-          }
-          break;
-        }
-        const headerTotal = idParsed.width + sizeParsed.width;
-        const rawHeader = shiftScratch(headerTotal);
-        this.#clusterRemaining -= headerTotal;
-        if (this.#sparseLength !== undefined && sizeParsed.value > this.#clusterRemaining) {
-          throw new Error('Element exceeds the sparse Cluster boundary.');
-        }
-        const childSize = Number.isFinite(this.#clusterRemaining)
-          ? Math.min(sizeParsed.value, Math.max(0, this.#clusterRemaining))
-          : sizeParsed.value;
-
-        if (idParsed.id === ID_SIMPLE_BLOCK) {
-          if (this.#sparseLength !== undefined && childSize < 4) throw new Error('Truncated sparse Cluster SimpleBlock.');
-          if (childSize === 0) {
-            omit(headerTotal);
-            finishClusterIfDone();
-            continue;
-          }
-          this.#pendingElementHeader = rawHeader;
-          this.#childRemaining = childSize;
-          this.#state = STATE_SIMPLE_BLOCK_TRACK;
-          continue;
-        }
-
-        if (idParsed.id === ID_BLOCK_GROUP) {
-          if (childSize === 0) {
-            omit(headerTotal);
-            finishClusterIfDone();
-            continue;
-          }
-          this.#pendingElementHeader = rawHeader;
-          this.#childRemaining = childSize;
-          this.#groupProbeChunks.length = 0;
-          this.#groupProbeLen = 0;
-          this.#groupProbeCursor = 0;
-          this.#state = STATE_BLOCK_GROUP_PROBE;
-          continue;
-        }
-
-        if (this.#sparseLength === undefined && (idParsed.id === ID_CLUSTER_TIMESTAMP || idParsed.id === ID_CLUSTER_SILENT_TRACKS)) {
-          if (childSize === 0) {
-            if (this.#clusterHeaderEmitted) output(rawHeader);
-            else {
-              this.#clusterPrefix.push(rawHeader);
-              this.#clusterPrefixBytes += rawHeader.byteLength;
-            }
-            finishClusterIfDone();
-            continue;
-          }
-          this.#pendingElementHeader = rawHeader;
-          this.#childRemaining = childSize;
-          this.#metaChunks.length = 0;
-          this.#state = STATE_CLUSTER_BUFFER_META;
-          continue;
-        }
-
-        if (
-          idParsed.id === ID_CLUSTER_PREV_SIZE
-          || idParsed.id === ID_CLUSTER_POSITION
-          || idParsed.id === ID_CRC32
-          || idParsed.id === ID_VOID
-        ) {
-          omit(headerTotal + childSize);
-          if (childSize === 0) {
-            finishClusterIfDone();
-          } else {
-            this.#childRemaining = childSize;
-            this.#state = STATE_CLUSTER_SKIP;
-          }
-          continue;
-        }
-
-        // Preserve any other Cluster child transparently when Cluster is active.
-        ensureClusterEmitted();
-        output(rawHeader);
-        if (childSize > 0) {
-          this.#childRemaining = childSize;
-          this.#state = STATE_CLUSTER_PASSTHROUGH;
-        } else {
-          finishClusterIfDone();
-        }
-        continue;
-      }
-
-      if (this.#state === STATE_SIMPLE_BLOCK_TRACK) {
-        const maxTrackBytes = Math.min(4, this.#childRemaining);
-        fillScratch(maxTrackBytes);
-        if (this.#sparseLength !== undefined && this.#scratchLen && vintWidth(this.#scratch[0]) + 3 > this.#childRemaining) {
-          throw new Error('Truncated sparse Cluster track header.');
-        }
-        const trackParsed = tryReadVintValue(this.#scratch, 0, Math.min(this.#scratchLen, maxTrackBytes), false, 4);
-        if (!trackParsed) break;
-        const trackBytes = shiftScratch(trackParsed.width);
-        const headerBytes = /** @type {Uint8Array} */ (this.#pendingElementHeader);
-        this.#pendingElementHeader = null;
-        this.#childRemaining -= trackParsed.width;
-        this.#clusterRemaining -= trackParsed.width;
-
-        if (this.#keepTracks.has(trackParsed.value)) {
-          this.#retainedBlocks++;
-          ensureClusterEmitted();
-          output(headerBytes);
-          output(trackBytes);
-          if (this.#childRemaining === 0) {
-            if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
-          } else {
-            this.#state = STATE_CLUSTER_PASSTHROUGH;
+            if (!Number.isSafeInteger(end)) throw Error('Invalid Segment child size.');
+            output(header);
+            this.#destination = true;
+            this.#payloadEnd = end;
           }
         } else {
-          this.#strippedBlocks++;
-          this.#strippedTrackSet.add(trackParsed.value);
-          omit(headerBytes.byteLength + trackParsed.width + this.#childRemaining);
-          if (this.#childRemaining === 0) {
-            if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
+          if (!Number.isSafeInteger(end) || end > (this.#groupEnd || this.#clusterEnd) || TOP_LEVEL_4BYTE_IDS.has(id)) {
+            throw Error('Invalid Cluster element boundary.');
+          }
+          if (!this.#groupEnd && id === ID_BLOCK_GROUP) {
+            this.#groupEnd = end;
+            this.#groupKeep = undefined;
+            this.#groupPrefix.append(header);
           } else {
-            this.#state = STATE_CLUSTER_SKIP;
+            if (track !== undefined) {
+              const keep = this.#keepTracks.has(track);
+              if (this.#groupEnd && this.#groupKeep !== undefined) throw Error('Duplicate Block in Cluster group.');
+              if (keep) {
+                this.#retainedBlocks++;
+                openCluster();
+                if (this.#groupEnd) output(this.#groupPrefix.take());
+              } else {
+                this.#strippedBlocks++;
+                this.#strippedTrackSet.add(track);
+                omit((this.#groupEnd || end) - start + this.#groupPrefix.length);
+                this.#groupPrefix.clear();
+              }
+              if (this.#groupEnd) this.#groupKeep = keep;
+              this.#destination = keep;
+            } else if (this.#groupEnd) {
+              this.#destination = this.#groupKeep ?? this.#groupPrefix;
+            } else if (id === ID_CLUSTER_PREV_SIZE || id === ID_CLUSTER_POSITION || id === ID_CRC32 || id === ID_VOID) {
+              omit(end - start);
+              this.#destination = false;
+            } else {
+              if (id === ID_CLUSTER_TIMESTAMP) {
+                if (this.#timestamp || end - this.#position > 8) throw Error('Invalid Cluster timestamp.');
+                this.#timestamp = true;
+              } else if (id !== ID_CLUSTER_SILENT_TRACKS) openCluster();
+              this.#destination = this.#clusterHeaderBytes ? this.#clusterPrefix : true;
+            }
+            write(header);
+            this.#payloadEnd = end;
           }
         }
-        continue;
       }
-
-      if (this.#state === STATE_BLOCK_GROUP_PROBE) {
-        const probeCap = Math.min(this.#childRemaining, MAX_BLOCK_GROUP_PROBE_BYTES - this.#groupProbeLen);
-        if (probeCap > 0) {
-          if (this.#scratchLen > 0) {
-            const take = Math.min(this.#scratchLen, probeCap);
-            const part = shiftScratch(take);
-            this.#groupProbeChunks.push(part);
-            this.#groupProbeLen += take;
-            this.#childRemaining -= take;
-            this.#clusterRemaining -= take;
-          } else if (offset < end) {
-            const take = Math.min(end - offset, probeCap);
-            const part = chunk.slice(offset, offset + take);
-            offset += take;
-            this.#groupProbeChunks.push(part);
-            this.#groupProbeLen += take;
-            this.#childRemaining -= take;
-            this.#clusterRemaining -= take;
-          }
-        }
-
-        const merged = this.#groupProbeChunks.length === 1
-          ? this.#groupProbeChunks[0]
-          : concatUint8Arrays(this.#groupProbeChunks, this.#groupProbeLen);
-        if (this.#groupProbeChunks.length > 1) {
-          this.#groupProbeChunks = [merged];
-        }
-
-        let resolvedTrack = /** @type {number | null} */ (null);
-        let needMore = false;
-
-        while (this.#groupProbeCursor < merged.byteLength) {
-          const avail = merged.byteLength - this.#groupProbeCursor;
-          let subId;
-          let subSize;
-          try {
-            subId = tryReadEbmlId(merged, this.#groupProbeCursor, avail, 4);
-            if (!subId) { needMore = true; break; }
-            subSize = tryReadVintValue(merged, this.#groupProbeCursor + subId.width, avail - subId.width, true, 8);
-            if (!subSize) { needMore = true; break; }
-          } catch {
-            resolvedTrack = -1;
-            break;
-          }
-          const subHeaderLen = subId.width + subSize.width;
-          if (subId.id === ID_BLOCK) {
-            const trackAvail = avail - subHeaderLen;
-            const trackParsed = tryReadVintValue(merged, this.#groupProbeCursor + subHeaderLen, trackAvail, false, 4);
-            if (!trackParsed) { needMore = true; break; }
-            resolvedTrack = trackParsed.value;
-            break;
-          }
-          const nextCursor = this.#groupProbeCursor + subHeaderLen + subSize.value;
-          if (nextCursor > merged.byteLength) {
-            needMore = true;
-            break;
-          }
-          this.#groupProbeCursor = nextCursor;
-        }
-
-        if (resolvedTrack === null && this.#childRemaining > 0 && this.#groupProbeLen < MAX_BLOCK_GROUP_PROBE_BYTES) {
-          if (offset < end || this.#scratchLen > 0) continue;
-          break;
-        }
-
-        const headerBytes = /** @type {Uint8Array} */ (this.#pendingElementHeader);
-        this.#pendingElementHeader = null;
-        this.#groupProbeChunks.length = 0;
-
-        // If Block track was undetermined within the bounded probe cap, conservatively keep the BlockGroup.
-        const keep = resolvedTrack === null || resolvedTrack <= 0 || this.#keepTracks.has(resolvedTrack);
-        if (keep) {
-          this.#retainedBlocks++;
-          ensureClusterEmitted();
-          output(headerBytes);
-          output(merged);
-          if (this.#childRemaining === 0) {
-            if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
-          } else {
-            this.#state = STATE_CLUSTER_PASSTHROUGH;
-          }
-        } else {
-          this.#strippedBlocks++;
-          if (resolvedTrack !== null) this.#strippedTrackSet.add(resolvedTrack);
-          omit(headerBytes.byteLength + merged.byteLength + this.#childRemaining);
-          if (this.#childRemaining === 0) {
-            if (!finishClusterIfDone()) this.#state = STATE_CLUSTER_CHILD_HEADER;
-          } else {
-            this.#state = STATE_CLUSTER_SKIP;
-          }
-        }
-        continue;
+      if (this.#position === this.#groupEnd) {
+        if (this.#groupKeep === undefined) throw Error('Missing Block in Cluster group.');
+        this.#groupEnd = 0;
+      }
+      if (this.#position === this.#clusterEnd) {
+        flushGap();
+        this.#closeCluster();
       }
     }
   }
 }
-
 /**
  * @param {readonly Uint8Array[]} parts
  * @param {number} totalLength
@@ -699,24 +385,11 @@ export function concatUint8Arrays(parts, totalLength) {
  * @returns {{ stream: TransformStream<Uint8Array, Uint8Array>, getStats: () => MatroskaStripStats }}
  */
 export function createMatroskaStripStream(options) {
-  const { windowLength } = options;
-  if (options.preserveOffsets && windowLength === undefined) throw new Error('Sparse output requires a Cluster window.');
-  const stripper = new MatroskaClusterStripper(options.keepTracks, options.preserveOffsets ? windowLength : undefined);
-  let bytesRead = 0;
+  const stripper = new MatroskaClusterStripper(options.keepTracks, options.windowLength, !!options.preserveOffsets);
   /** @type {TransformStream<Uint8Array, Uint8Array>} */
   const stream = new TransformStream({
-    transform(chunk, controller) {
-      if (windowLength !== undefined) {
-        for (let offset = 0; offset < chunk.byteLength && bytesRead + offset < 4; offset++) {
-          if (chunk[offset] !== CLUSTER_UNKNOWN_HEADER[bytesRead + offset]) throw new Error('The byte window must start at a Matroska Cluster.');
-        }
-        bytesRead += chunk.byteLength;
-        if (bytesRead > windowLength) throw new Error('The Matroska Cluster window exceeded its declared length.');
-      }
-      stripper.push(chunk, slice => controller.enqueue(slice));
-    },
+    transform(chunk, controller) { stripper.push(chunk, slice => controller.enqueue(slice)); },
     flush() {
-      if (windowLength !== undefined && (bytesRead < 5 || bytesRead !== windowLength)) throw new Error('The Matroska Cluster window is truncated.');
       stripper.finish();
       options.onStats?.(stripper.stats());
     },

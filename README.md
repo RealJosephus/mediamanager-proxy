@@ -52,7 +52,9 @@ Web and PWA decoder playback can strip unselected **embedded audio** from finite
 
 Use the strong ETag from the first range as the If-Range validator. On origins with only a Last-Modified date, send the exact HTTP date. Each Cluster response carries the original file length in X-Stream-Window-Range and the available source validators in X-Stream-Source-ETag and X-Stream-Source-Last-Modified. Check those values before using any transformed bytes.
 
-For relative cue positions or an unknown-size Cluster, request `layout=sparse` with a closed `window` covering one complete Cluster and a track selection. For an unknown size, end the range immediately before the next indexed Segment element or at the end of the Segment. The proxy checks child boundaries while streaming. An intervening Cluster, metadata section or partial child fails the stream. Discard incomplete responses and read the original range.
+Every closed `window` covers one complete Cluster with a timestamp and an explicit track selection. Both layouts check element sizes and BlockGroup boundaries as bytes arrive, including the children of removed groups. A second Cluster, partial child, duplicate Block or more than 64 KiB of metadata before a group's Block fails the stream. Discard incomplete responses and read the original range.
+
+For relative cue positions or an unknown-size Cluster, request `layout=sparse`. For an unknown size, end the range immediately before the next indexed Segment element or at the end of the Segment.
 
 The proxy responds with `X-Stream-Window-Layout: sparse`. Each top-level Void inside that Cluster has a four-byte unsigned big-endian payload giving the total original length of the omitted run, including its headers. Original top-level Voids and obsolete CRC and position elements participate in those runs. A reader restores the source Cluster header and expands the runs into virtual EBML Voids before seeking. Other elements, including nested Voids inside retained BlockGroups, keep their exact bytes. Reject any gap map that fails to cover the source Cluster exactly.
 
