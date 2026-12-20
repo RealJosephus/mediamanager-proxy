@@ -6,6 +6,8 @@ The Node and Worker entry points serve short-lived HMAC-signed media URLs. A raw
 
 The media-server operator mounts the ticket issuer at the media API origin. The player can then fetch the sealed ticket from that origin and use a separate host for media delivery. Both routes run the same proxy configuration.
 
+MediaManager administrators can check a delivery profile before activating it. Route `GET /health` on the same base path as `GET /stream`. Without a ticket this endpoint reports runtime availability. A signed check carries a sealed, random identifier under `https://check.mediamanager.invalid/` and returns that identifier in `X-Stream-Check` on a 204 response. Both services must agree on their signing and sealing keys. Checks never fetch an upstream, and the health endpoint rejects media tickets.
+
 1. Set a random server-side `PROXY_SIGNING_SECRET` and `PROXY_SEALING_SECRET` on the issuer and stream service. For example, generate each value with `openssl rand -hex 32`.
 2. Set `CLIENT_PROXY_PUBLIC_URL` to the public stream base, for example `https://edge.example.net/movies/`. Route `/movies/stream` to this proxy, preserving the public Host, path and query.
 3. Set `ALLOWED_ORIGINS` to the exact Web player origin, for example `https://watch.example.net`. Separate additional trusted player origins with commas. Profile issuance requires an explicit matching origin.

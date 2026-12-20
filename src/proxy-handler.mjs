@@ -220,7 +220,8 @@ export function createProxyFetchHandler() {
       return new Response(null, { status: 204, headers: corsPreflight });
     }
 
-    if (url.pathname.endsWith('/health') || url.pathname === '/health') {
+    const health = url.pathname.endsWith('/health');
+    if (health && !url.searchParams.has('ticket')) {
       const headers = corsPreflight ?? new Headers();
       headers.set('Content-Type', 'application/json; charset=utf-8');
       headers.set('Cache-Control', 'no-store');
@@ -250,6 +251,16 @@ export function createProxyFetchHandler() {
     } catch (error) {
       const msg = error instanceof Error && error.name === 'Error' ? error.message : 'Invalid ticket.';
       return new Response(msg, { status: 401, headers: corsPreflight ?? undefined });
+    }
+
+    // Delivery checks use the same signed and sealed tickets as media, with a
+    // reserved destination that never reaches the network or returns a media URL.
+    const probe = /^https:\/\/check\.mediamanager\.invalid\/([0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/u.exec(ticket.url);
+    if (health || probe) {
+      if (!health || !probe || ticket.mode !== 'server-proxy' || ticket.profileGrant || ticket.sealedHeaders) {
+        return new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store' } });
+      }
+      return new Response(null, { status: 204, headers: { 'Cache-Control': 'no-store', 'X-Stream-Check': probe[1] } });
     }
 
     const corsHeaders = buildCorsHeaders(request, env, ticket.origin);

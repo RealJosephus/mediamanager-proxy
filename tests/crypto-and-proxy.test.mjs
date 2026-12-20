@@ -18,6 +18,34 @@ import worker from '../src/worker.mjs';
 const SIGN_SECRET = 'test-signing-secret-32-chars-minimum!!';
 const SEAL_SECRET = 'test-sealing-secret-32-chars-minimum!!';
 
+test('authenticated health checks verify delivery credentials without contacting an upstream or exposing media', async () => {
+  const nonce = crypto.randomUUID();
+  const env = { PROXY_SIGNING_SECRET: SIGN_SECRET, PROXY_SEALING_SECRET: SEAL_SECRET,
+    nowEpochSeconds: () => 1000, upstreamFetch: async () => assert.fail('Unexpected upstream request') };
+  const make = async (upstreamUrl = 'https://check.mediamanager.invalid/' + nonce) => new URL(await buildSignedProxyUrl({
+    proxyBaseUrl: 'https://proxy.example/edge/', upstreamUrl, mode: 'server-proxy', sealUpstreamUrl: true,
+    signingSecret: SIGN_SECRET, sealingSecret: SEAL_SECRET, nowEpochSeconds: 1000, ttlSeconds: 30,
+  }));
+  const url = await make();
+  assert.ok(!url.href.includes(nonce));
+  assert.equal((await worker.fetch(new Request(url), env)).status, 403);
+  url.pathname = '/edge/health';
+  const response = await worker.fetch(new Request(url), env);
+  assert.equal(response.status, 204);
+  assert.equal(response.headers.get('X-Stream-Check'), nonce);
+  assert.equal(response.headers.get('Cache-Control'), 'no-store');
+  for (const change of [{ PROXY_SIGNING_SECRET: SEAL_SECRET }, { PROXY_SEALING_SECRET: SIGN_SECRET }, { nowEpochSeconds: () => 1031 }]) {
+    const denied = await worker.fetch(new Request(url), { ...env, ...change });
+    assert.equal(denied.status, 401);
+    assert.equal(denied.headers.get('X-Stream-Check'), null);
+  }
+  const media = await make('https://storage.example/file?secret=sensitive');
+  media.pathname = '/edge/health';
+  const denied = await worker.fetch(new Request(media), env);
+  assert.equal(denied.status, 403);
+  assert.equal(await denied.text(), '');
+});
+
 test('profile issuer checks current source permissions and binds finite reads to the active grant, edition and player origin', async () => {
   const source = 'https://library.example/emby/', origin = 'https://player.example';
   const profile = { source, userId: 'viewer', revision: 'approval-1' };
