@@ -4,6 +4,7 @@
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { createProxyFetchHandler } from './proxy-handler.mjs';
 
@@ -60,21 +61,18 @@ export function createNodeProxyServer(options = {}) {
         res.setHeader(key, value);
       });
 
-      if (!webRes.body || req.method === 'HEAD') {
+      if (!webRes.body || req.method === 'HEAD' || abort.signal.aborted) {
         await webRes.body?.cancel();
         res.end();
         return;
       }
 
       const nodeStream = Readable.fromWeb(/** @type {import('node:stream/web').ReadableStream} */ (webRes.body));
-      nodeStream.on('error', () => {
-        if (!res.headersSent) {
-          res.statusCode = 502;
-        }
-        res.destroy();
-      });
-      nodeStream.pipe(res);
+      // Aborting fetch alone cannot release a buffered or transformed response.
+      // Cancel its reader on disconnect, including a seek while the pipe is paused.
+      await pipeline(nodeStream, res, { signal: abort.signal });
     } catch {
+      if (res.destroyed || abort.signal.aborted) return;
       if (!res.headersSent) {
         res.statusCode = 500;
         res.end('Internal Proxy Error');

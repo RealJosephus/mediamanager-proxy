@@ -401,6 +401,49 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(rejected.status, 502);
 });
 
+test('disconnecting an active range cancels its source reader even when the origin ignores the signal', { timeout: 15000 }, async t => {
+  /** @type {() => void} */
+  let release = () => {};
+  const cancelled = new Promise(resolve => { release = () => resolve(undefined); });
+  let releases = 0;
+  const proxy = createNodeProxyServer({ env: {
+    PROXY_SIGNING_SECRET: SIGN_SECRET,
+    upstreamFetch: async (_input, options) => {
+      const range = new Headers(options?.headers).get('Range');
+      if (range === 'bytes=8-11') return new Response(new Uint8Array([8, 9, 10, 11]), {
+        status: 206, headers: { 'Content-Range': 'bytes 8-11/65536' },
+      });
+      assert.equal(range, 'bytes=0-65535');
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(new Uint8Array(4096)); },
+        cancel() { releases++; release(); },
+      }), { status: 206, headers: { 'Content-Range': 'bytes 0-65535/65536' } });
+    },
+  } });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', () => resolve(undefined)));
+  t.after(() => {
+    proxy.closeAllConnections();
+    return new Promise(resolve => proxy.close(() => resolve(undefined)));
+  });
+  const address = proxy.address();
+  assert.ok(address && typeof address === 'object');
+  const url = await buildSignedProxyUrl({ proxyBaseUrl: `http://127.0.0.1:${address.port}`,
+    upstreamUrl: 'https://cdn.example.net/movie.mkv', signingSecret: SIGN_SECRET });
+  const first = await fetch(url, { headers: { Range: 'bytes=0-65535' }, signal: t.signal });
+  assert.equal(first.status, 206);
+  assert.equal(first.headers.get('Content-Length'), '65536');
+  const reader = first.body?.getReader();
+  assert.ok(reader);
+  assert.equal((await reader.read()).done, false);
+  await reader.cancel();
+  await cancelled;
+  const next = await fetch(url, { headers: { Range: 'bytes=8-11' }, signal: t.signal });
+  assert.equal(next.status, 206);
+  assert.equal(next.headers.get('Content-Length'), '4');
+  assert.deepEqual(new Uint8Array(await next.arrayBuffer()), new Uint8Array([8, 9, 10, 11]));
+  assert.equal(releases, 1);
+});
+
 test('Node HTTP server adapter handles streaming GET and HEAD requests end-to-end', async () => {
   const payload = new TextEncoder().encode('0123456789abcdefghijklmnopqrstuvwxyz');
   const proxyServer = createNodeProxyServer({

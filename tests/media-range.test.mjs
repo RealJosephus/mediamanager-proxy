@@ -107,6 +107,7 @@ test('raw GET and HEAD reject incorrect spans and changed editions before forwar
     assert.equal((await reply(method, 'bytes 8-10/16', '"current"')).status, 502);
     const valid = await reply(method, 'bytes 8-11/16', '"current"');
     assert.equal(valid.status, 206);
+    assert.equal(valid.headers.get('Content-Length'), '4');
     assert.equal((await valid.arrayBuffer()).byteLength, method === 'HEAD' ? 0 : 4);
   }
   for (const count of [3, 5]) {

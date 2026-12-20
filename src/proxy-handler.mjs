@@ -406,7 +406,8 @@ export function createProxyFetchHandler() {
         : null;
 
     if (!keepTracks) {
-      if (upstreamContentLength) outHeaders.set('Content-Length', upstreamContentLength);
+      if (rangeLength !== undefined) outHeaders.set('Content-Length', String(rangeLength));
+      else if (upstreamContentLength) outHeaders.set('Content-Length', upstreamContentLength);
       if (contentRange) outHeaders.set('Content-Range', contentRange);
       outHeaders.set('X-Stream-Stripped-Bytes', '0');
       if (request.method === 'HEAD') await upstreamRes.body?.cancel();
