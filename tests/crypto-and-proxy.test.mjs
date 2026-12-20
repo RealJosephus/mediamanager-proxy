@@ -340,8 +340,18 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
   assert.equal(upstreamCalls[0].headers.get('Range'), `bytes=0-${clusterBytes.byteLength - 1}`);
 
   for (const target of [signedUrl + '&layout=sparse', winUrl.href + '&layout=other',
-    winUrl.href + '&layout=sparse&strip=0', winUrl.href + '&layout=sparse&layout=sparse']) {
+    winUrl.href + '&layout=sparse&strip=0', winUrl.href + '&layout=sparse&layout=sparse',
+    winUrl.href + '&strip=0', signedUrl + '&window=', signedUrl + '&window=0-3',
+    winUrl.href + '&window=0-9', winUrl.href + '&keepTracks=1&keepTracks=2',
+    ...['', '1,', '1,0', '1,256', '1,2.0', '1,3e0', '0x10', '1,'.repeat(255) + '1']
+      .map(value => winUrl.href + '&keepTracks=' + value)]) {
     assert.equal((await worker.fetch(new Request(target), env)).status, 400);
+  }
+  for (const method of ['GET', 'HEAD']) {
+    const mixed = new Request(winUrl.href, { method, headers: { Range: 'bytes=0-9' } });
+    assert.equal((await worker.fetch(mixed, env)).status, 400);
+    const ambiguous = new Request(winUrl.href + '&keepTracks=1', { method, headers: { 'X-Stream-Strip-Tracks': '2' } });
+    assert.equal((await worker.fetch(ambiguous, env)).status, 400);
   }
   assert.equal(upstreamCalls.length, 1);
   const sparse = await worker.fetch(new Request(winUrl.href + '&layout=sparse'), env);

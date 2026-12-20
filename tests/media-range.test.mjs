@@ -60,6 +60,33 @@ test('accept only consistent unsatisfied media ranges and discard upstream diagn
   }
 });
 
+test('signed raw and Cluster requests discard private storage errors and cancel unread bodies', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) for (const suffix of ['', '&window=0-63']) {
+    for (const status of [401, 403, 404, 429, 503]) {
+      let cancelled = false;
+      const request = new Request(address + suffix, { method, headers: { Origin: 'https://player.example' } });
+      const result = await handle(request, {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(new ReadableStream({
+          start(controller) { controller.enqueue(new TextEncoder().encode('private storage document')); },
+          cancel() { cancelled = true; },
+        }), { status, headers: { 'Content-Type': 'text/html', ETag: '"private"', 'Content-Length': '24' } }),
+      });
+      assert.equal(cancelled, true);
+      assert.equal(result.status, status);
+      assert.equal(result.body, null);
+      assert.equal(result.headers.get('Access-Control-Allow-Origin'), 'https://player.example');
+      for (const name of ['ETag', 'Content-Type', 'Content-Length', 'X-Stream-Window-Range']) {
+        assert.equal(result.headers.has(name), false);
+      }
+    }
+  }
+});
+
 test('raw GET and HEAD reject incorrect spans and changed editions before forwarding a partial response', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',

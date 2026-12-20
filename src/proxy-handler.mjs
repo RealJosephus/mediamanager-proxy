@@ -78,11 +78,9 @@ export function isPrivateOrLoopbackHost(hostname) {
  */
 export function parseKeepTracksParam(raw) {
   if (!raw || !raw.trim()) return undefined;
-  const nums = raw
-    .split(',')
-    .map(part => Number(part.trim()))
-    .filter(n => Number.isInteger(n) && n > 0 && n <= 255);
-  return nums.length ? [...new Set(nums)] : undefined;
+  const parts = raw.split(',').map(part => part.trim());
+  if (parts.length > 255 || parts.some(part => !/^\d{1,3}$/u.test(part) || +part < 1 || +part > 255)) return;
+  return [...new Set(parts.map(Number))];
 }
 
 /**
@@ -91,7 +89,7 @@ export function parseKeepTracksParam(raw) {
  * @returns {{ start: number, end: number } | null}
  */
 function parseWindowBounds(raw) {
-  if (!raw) return null;
+  if (raw === null) return null;
   const match = /^(\d+)-(\d+)$/.exec(raw.trim());
   if (!match) throw new Error('Invalid window parameter; expected start-end.');
   const start = Number(match[1]);
@@ -303,6 +301,23 @@ export function createProxyFetchHandler() {
 
     const clientRange = request.headers.get('Range');
     const clientIfRange = request.headers.get('If-Range');
+    const queryTracks = url.searchParams.get('keepTracks');
+    const headerTracks = request.headers.get('X-Stream-Strip-Tracks');
+    const override = queryTracks ?? headerTracks;
+    const overrideKeepTracks = parseKeepTracksParam(override);
+    const strip = url.searchParams.get('strip');
+    const effectiveKeepTracks = strip === '0' ? undefined : (overrideKeepTracks ?? ticket.keepTracks);
+    const layout = url.searchParams.get('layout');
+    // A window describes one transformed Cluster. Never reinterpret a malformed
+    // selection as the ticket default, a raw range or a full-file download.
+    if (['window', 'layout', 'keepTracks', 'strip'].some(key => url.searchParams.getAll(key).length > 1)
+      || queryTracks !== null && headerTracks !== null
+      || override !== null && !overrideKeepTracks
+      || strip !== null && strip !== '0' && strip !== '1'
+      || layout !== null && (layout !== 'sparse' || !windowBounds)
+      || windowBounds && (clientRange !== null || !effectiveKeepTracks?.length || windowBounds.end - windowBounds.start < 4)) {
+      return new Response('Invalid Cluster selection.', { status: 400, headers: corsHeaders });
+    }
     let bounds = windowBounds;
     if (ticket.profileGrant) {
       // Bound the amount of data an individual read can consume after revocation.
@@ -310,8 +325,7 @@ export function createProxyFetchHandler() {
       if (!bounds && match) bounds = { start: Number(match[1]), end: Number(match[2]) };
       if (!bounds || !Number.isSafeInteger(bounds.start) || !Number.isSafeInteger(bounds.end)
         || bounds.end < bounds.start || bounds.end - bounds.start >= 8 * 1024 * 1024
-        || windowBounds && (clientRange || !parseKeepTracksParam(url.searchParams.get('keepTracks') ?? request.headers.get('X-Stream-Strip-Tracks'))
-          || url.searchParams.get('strip') === '0')) return new Response(null, { status: 400, headers: corsHeaders });
+        || windowBounds && !overrideKeepTracks) return new Response(null, { status: 400, headers: corsHeaders });
     }
     upstreamHeaders.set('Accept-Encoding', 'identity');
     if (windowBounds) {
@@ -320,19 +334,6 @@ export function createProxyFetchHandler() {
       upstreamHeaders.set('Range', clientRange);
     }
     if (clientIfRange && (windowBounds || clientRange)) upstreamHeaders.set('If-Range', clientIfRange);
-
-    // Dynamic track switching across Cues windows: allow query/header override only to select tracks
-    // when stripping is enabled (or explicitly opted-in via query/header).
-    const overrideKeepTracks =
-      parseKeepTracksParam(url.searchParams.get('keepTracks'))
-      ?? parseKeepTracksParam(request.headers.get('X-Stream-Strip-Tracks'));
-    const stripDisabled = url.searchParams.get('strip') === '0';
-    const effectiveKeepTracks = stripDisabled ? undefined : (overrideKeepTracks ?? ticket.keepTracks);
-    const layout = url.searchParams.get('layout');
-    if (layout !== null && (layout !== 'sparse' || !windowBounds || !effectiveKeepTracks?.length
-      || windowBounds.end - windowBounds.start < 4 || clientRange || url.searchParams.getAll('layout').length !== 1)) {
-      return new Response('Invalid Cluster layout request.', { status: 400, headers: corsHeaders });
-    }
 
     const fetchImpl = env.upstreamFetch ?? fetch;
     let upstreamRes;
@@ -367,7 +368,9 @@ export function createProxyFetchHandler() {
       outHeaders.delete('Content-Length');
       return new Response(null, { status: 416, headers: outHeaders });
     }
-    if (ticket.profileGrant && upstreamRes.status !== 206) {
+    // Storage error pages can echo a signed URL, a filesystem path or credentials.
+    // Preserve the status for playback recovery, but never relay the document.
+    if (!upstreamRes.ok || ticket.profileGrant && upstreamRes.status !== 206) {
       await upstreamRes.body?.cancel();
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }
