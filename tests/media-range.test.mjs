@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSignedProxyUrl, createProxyFetchHandler, mediaRangeLength } from '../src/index.mjs';
+import { buildSignedProxyUrl, createProxyFetchHandler, exactMediaBody, mediaRangeLength } from '../src/index.mjs';
 
 test('single range checks retain exact offsets above 2^53 and handle suffixes and EOF clipping', () => {
   const headers = new Headers({ 'Content-Range': 'bytes 9007199254740993-9007199254740995/9007199254740996' });
@@ -28,6 +28,56 @@ test('partial reads require the exact strong tag or the same HTTP last modificat
     assert.equal(mediaRangeLength('bytes=2-4', bad, headers), undefined);
   headers.delete('Last-Modified');
   assert.equal(mediaRangeLength('bytes=2-4', date, headers), undefined);
+});
+
+test('a range cannot complete until the origin has ended cleanly', async () => {
+  for (const ending of ['close', 'extra', 'broken', 'cancel']) {
+    const source = new TransformStream();
+    const writer = source.writable.getWriter();
+    const reader = exactMediaBody(source.readable, 4n).getReader();
+    const next = reader.read();
+    await writer.write(Uint8Array.of(1, 2, 3, 4));
+    assert.deepEqual((await next).value, Uint8Array.of(1, 2, 3));
+    const last = reader.read();
+    await writer.write(new Uint8Array());
+    if (ending === 'close') {
+      await writer.close();
+      assert.deepEqual((await last).value, Uint8Array.of(4));
+      assert.equal((await reader.read()).done, true);
+    } else if (ending === 'cancel') {
+      const failure = assert.rejects(writer.closed, /seek/);
+      await reader.cancel(new Error('seek'));
+      assert.equal((await last).done, true);
+      await failure;
+    } else {
+      const failure = assert.rejects(last, /Oversized media range|origin error/);
+      if (ending === 'extra') await writer.write(Uint8Array.of(5));
+      else await writer.abort(new Error('origin error'));
+      await failure;
+    }
+  }
+  const one = exactMediaBody(new Blob([Uint8Array.of(0)]).stream(), 1n);
+  assert.deepEqual(new Uint8Array(await new Response(one).arrayBuffer()), Uint8Array.of(0));
+});
+
+test('a multipart body cannot supply a single range or an entire media file', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) {
+    for (const status of [200, 206]) {
+      const response = await handle(new Request(address, { method, headers: { Range: 'bytes=8-11' } }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(method === 'HEAD' ? null : Uint8Array.of(1, 2, 3, 4), {
+          status, headers: { 'Content-Type': 'Multipart/ByteRanges; boundary=part',
+            ...(status === 206 && { 'Content-Range': 'bytes 8-11/16' }) },
+        }),
+      });
+      assert.equal(response.status, 502);
+      assert.equal(response.headers.has('Content-Range'), false);
+    }
+  }
 });
 
 test('accept only consistent unsatisfied media ranges and discard upstream diagnostics', async () => {

@@ -385,6 +385,10 @@ export function createProxyFetchHandler() {
       await upstreamRes.body?.cancel();
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }
+    if (upstreamContentLength !== null && !/^\d+$/u.test(upstreamContentLength)) {
+      await upstreamRes.body?.cancel();
+      return new Response(null, { status: 502, headers: corsHeaders });
+    }
     if (upstreamRes.headers.has('Content-Encoding') && upstreamRes.headers.get('Content-Encoding')?.toLowerCase() !== 'identity') {
       await upstreamRes.body?.cancel();
       return new Response('Upstream media must use identity encoding.', { status: 502, headers: corsHeaders });
@@ -403,7 +407,8 @@ export function createProxyFetchHandler() {
         await upstreamRes.body?.cancel();
         return new Response('Upstream did not serve the requested byte window.', { status: 502, headers: corsHeaders });
       }
-    } else if (upstreamRes.ok && contentRange) {
+    } else if (upstreamRes.ok && (contentRange || upstreamRes.status !== 206
+      && /(?:^|,)\s*multipart\/byteranges(?:\s*[;,]|$)/iu.test(upstreamRes.headers.get('Content-Type') ?? ''))) {
       await upstreamRes.body?.cancel();
       return new Response('Unexpected upstream byte range.', { status: 502, headers: corsHeaders });
     }
@@ -424,6 +429,7 @@ export function createProxyFetchHandler() {
       if (request.method === 'HEAD') await upstreamRes.body?.cancel();
       let body = request.method === 'HEAD' ? null : upstreamRes.body;
       if (body && rangeLength !== undefined) body = exactMediaBody(body, rangeLength);
+      else if (body && upstreamContentLength) body = exactMediaBody(body, BigInt(upstreamContentLength));
       return new Response(body, {
         status: upstreamRes.status,
         headers: outHeaders,

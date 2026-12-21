@@ -47,6 +47,7 @@ export function mediaRangeLength(requested, validator, headers, { exact, require
   const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/iu.exec(headers.get('Content-Range') ?? '');
   if (!request || !actual || !request[1] && !request[2]) return;
   if (!matchesMediaValidator(validator, headers)) return;
+  if (/(?:^|,)\s*multipart\//iu.test(headers.get('Content-Type') ?? '')) return;
   if ((headers.get('Content-Encoding') ?? 'identity').toLowerCase() !== 'identity') return;
   const start = BigInt(actual[1]), end = BigInt(actual[2]);
   const total = actual[3] === '*' ? undefined : BigInt(actual[3]);
@@ -75,12 +76,22 @@ export function mediaRangeLength(requested, validator, headers, { exact, require
  */
 export function exactMediaBody(body, length) {
   let remaining = length;
+  /** @type {number | undefined} */
+  let last;
   return body.pipeThrough(new TransformStream({
     transform(chunk, controller) {
+      if (!chunk.byteLength) return;
       remaining -= BigInt(chunk.byteLength);
       if (remaining < 0n) throw Error('Oversized media range');
-      controller.enqueue(chunk);
+      if (remaining) return controller.enqueue(chunk);
+      // A receiver can finish a Content-Length response before the next
+      // origin read. Commit the last byte only after a clean EOF.
+      last = chunk[chunk.byteLength - 1];
+      if (chunk.byteLength > 1) controller.enqueue(chunk.subarray(0, -1));
     },
-    flush() { if (remaining) throw Error('Incomplete media range'); },
+    flush(controller) {
+      if (remaining) throw Error('Incomplete media range');
+      if (last !== undefined) controller.enqueue(Uint8Array.of(last));
+    },
   }));
 }

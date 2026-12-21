@@ -184,8 +184,14 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       assert.equal((await edgeHead.arrayBuffer()).byteLength, 0);
       const edgeRange = await edge.dispatchFetch(signedUrl, { headers: { Range: 'bytes=0-63' } });
       assert.equal(edgeRange.status, 206);
+      assert.equal(edgeRange.headers.get('Content-Length'), '64');
       assert.equal(edgeRange.headers.get('Content-Range'), `bytes 0-63/${sourceBytes.byteLength}`);
       assert.deepEqual(new Uint8Array(await edgeRange.arrayBuffer()), sourceBytes.subarray(0, 64));
+      const edgeRangeHead = await edge.dispatchFetch(signedUrl, { method: 'HEAD', headers: { Range: 'bytes=0-63' } });
+      assert.equal(edgeRangeHead.status, 206);
+      assert.equal(edgeRangeHead.headers.get('Content-Length'), '64');
+      assert.equal(edgeRangeHead.headers.get('Content-Range'), edgeRange.headers.get('Content-Range'));
+      assert.equal((await edgeRangeHead.arrayBuffer()).byteLength, 0);
 
       await writeFile(strippedMkv, strippedBytes);
 

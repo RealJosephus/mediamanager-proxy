@@ -42,19 +42,30 @@ for (const { runtime, executable, args } of listeners) {
   test(runtime + ' streams the packaged listener with sealed headers, native ranges and cancellable Cluster windows',
     { timeout: 45_000 }, async t => {
       const closed = new AbortController();
+      const finish = new Map(['/overflow', '/disconnect', '/chunked'].map(path => /** @type {const} */ ([path, new AbortController()])));
       let requests = 0;
       const source = createServer((request, response) => {
         requests++;
         const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? '');
         if (!range || request.headers.cookie !== 'session=test-only' || request.headers['if-range'] !== validator
-          || request.headers.referer !== 'https://drive.example/' || !['/media', '/cancel'].includes(request.url ?? '')) {
+          || request.headers.referer !== 'https://drive.example/' || !['/media', '/cancel', ...finish.keys()].includes(request.url ?? '')) {
           response.writeHead(400).end();
           return;
         }
         const start = Number(range[1]), end = Number(range[2]), bytes = media.subarray(start, end + 1);
+        const tail = finish.get(request.url ?? '');
         response.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + media.length,
-          'Content-Type': 'video/x-matroska', 'Content-Length': bytes.length, ETag: validator });
+          'Content-Type': 'video/x-matroska', ...(!tail && { 'Content-Length': bytes.length }), ETag: validator });
         if (request.method === 'HEAD') { response.end(); return; }
+        if (tail) {
+          tail.signal.addEventListener('abort', () => {
+            if (request.url === '/disconnect') response.destroy();
+            else if (request.url === '/overflow') response.end(Uint8Array.of(0xff));
+            else response.end();
+          }, { once: true });
+          response.write(bytes);
+          return;
+        }
         if (request.url === '/cancel') {
           // A streaming listener must deliver the first video block without
           // waiting for the rest and cancel this outstanding origin read.
@@ -110,6 +121,33 @@ for (const { runtime, executable, args } of listeners) {
         assert.equal(response.headers.get('ETag'), validator);
         assert.deepEqual(new Uint8Array(await response.arrayBuffer()), method === 'HEAD' ? new Uint8Array() : media.slice(400, 844));
       }
+      for (const [path, tail] of finish) {
+        const response = await fetch(await sign(path), { signal, headers: { ...headers, Range: 'bytes=' + bounds } });
+        assert.equal(response.status, 206);
+        assert.equal(response.headers.get('Content-Length'), String(cluster.byteLength));
+        const reader = response.body?.getReader();
+        assert.ok(reader);
+        const first = await reader.read();
+        assert.ok(first.value?.length);
+        // The source has sent every promised byte but has not ended the chunked message.
+        tail.abort();
+        const chunks = [first.value];
+        const drain = async () => {
+          for (;;) {
+            const chunk = await reader.read();
+            if (chunk.done) return;
+            chunks.push(chunk.value);
+          }
+        };
+        if (path === '/chunked') {
+          await drain();
+          assert.deepEqual(new Uint8Array(Buffer.concat(chunks)), cluster);
+        } else {
+          await assert.rejects(drain(), /terminated|closed|reset|aborted/i);
+          assert.ok(Buffer.concat(chunks).length < cluster.length);
+          signal.throwIfAborted();
+        }
+      }
       for (const sparse of [false, true]) {
         const response = await fetch(window + (sparse ? '&layout=sparse' : ''), { headers, signal });
         assert.equal(response.status, 200);
@@ -132,6 +170,6 @@ for (const { runtime, executable, args } of listeners) {
       const disconnected = once(closed.signal, 'abort', { signal });
       controller.abort();
       await disconnected;
-      assert.equal(requests, 5);
+      assert.equal(requests, 5 + finish.size);
     });
 }
