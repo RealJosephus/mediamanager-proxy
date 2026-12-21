@@ -181,11 +181,18 @@ test('both layouts reject malformed or ambiguous Clusters even when the broken b
   const video = makeSimpleBlock(1, 0, 12, 0x11);
   const cluster = makeCluster(0, [video]);
   const block = makeElement([0xa1], Uint8Array.of(0x82, 0, 0, 0, 66));
+  const selected = makeElement([0xa1], Uint8Array.of(0x81, 0, 0, 0, 42));
   const group = (/** @type {Uint8Array} */ content) => makeElement([0xa0], content);
+  const misplaced = [video, group(block), makeElement([0xe7], Uint8Array.of(0)),
+    makeElement([0xa2], Uint8Array.of(1)), makeElement([0xaf], Uint8Array.of(2))];
   const invalid = [
     cluster.subarray(0, -1), concatUint8Arrays([cluster, cluster], cluster.length * 2),
     makeElement([0x1f, 0x43, 0xb6, 0x75], video),
-    ...[Uint8Array.of(0xa3), Uint8Array.of(0xa3, 0x84, 0x80, 0, 0, 0), Uint8Array.of(0xa3, 0x88, 0x82),
+    ...[block, selected, makeElement([0xa2], Uint8Array.of(1)), makeElement([0xaf], Uint8Array.of(2)),
+      ...misplaced.flatMap(child => [block, selected].flatMap(frame =>
+        [group(Uint8Array.of(...frame, ...child)), group(Uint8Array.of(...child, ...frame))])),
+      Uint8Array.of(0xa3), Uint8Array.of(0xa3, 0x84, 0x80, 0, 0, 0), Uint8Array.of(0xa3, 0x88, 0x82),
+      Uint8Array.of(0xa3, 0x84, 0x82, 0, 0, 0), group(makeElement([0xa1], Uint8Array.of(0x81, 0, 0, 0))),
       makeElement([0xe7], Uint8Array.of(0)), makeElement([0x1c, 0x53, 0xbb, 0x6b], Uint8Array.of(0)),
       group(new Uint8Array()), group(block.subarray(0, -1)), group(concatUint8Arrays([block, block], 2 * block.length)),
       group(makeElement([0xa1], Uint8Array.of(0x82, 0))), group(Uint8Array.of(...block, 0x9b, 0x84, 0)),

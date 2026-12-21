@@ -17,8 +17,12 @@ const ID_CLUSTER_PREV_SIZE = 0xab;
 const ID_SIMPLE_BLOCK = 0xa3;
 const ID_BLOCK_GROUP = 0xa0;
 const ID_BLOCK = 0xa1;
+const ID_BLOCK_VIRTUAL = 0xa2;
+const ID_ENCRYPTED_BLOCK = 0xaf;
 const ID_CRC32 = 0xbf;
 const ID_VOID = 0xec;
+const CLUSTER_CHILDREN = new Set([ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
+  ID_CLUSTER_PREV_SIZE, ID_SIMPLE_BLOCK, ID_BLOCK_GROUP]);
 
 const SEGMENT_UNKNOWN_HEADER = new Uint8Array([
   0x18, 0x53, 0x80, 0x67,
@@ -219,7 +223,7 @@ export class MatroskaClusterStripper {
       if (!number) return;
       track = number.value;
       length += number.width;
-      if (!Number.isSafeInteger(track) || !track || this.#position + length + 3 > end) throw Error('Invalid Cluster block header.');
+      if (!Number.isSafeInteger(track) || !track || this.#position + length + 3 >= end) throw Error('Invalid Cluster block header.');
     }
     return { id: id.id, end, length, track };
   }
@@ -294,6 +298,12 @@ export class MatroskaClusterStripper {
         const start = this.#position;
         this.#position += length;
         if (!this.#groupEnd && this.#clusterEnd === Infinity && TOP_LEVEL_4BYTE_IDS.has(id)) this.#closeCluster();
+        // Never forward an unclassified frame as metadata of a retained track.
+        // Omitted groups also need validation even after seeing their Block.
+        if (id === ID_ENCRYPTED_BLOCK || id === ID_BLOCK_VIRTUAL || (id === ID_BLOCK && !this.#groupEnd)
+          || ((!this.#clusterEnd || this.#groupEnd) && CLUSTER_CHILDREN.has(id))) {
+          throw Error('Misplaced or unsupported Cluster child.');
+        }
         if (!this.#clusterEnd) {
           if (this.#windowLength !== undefined) {
             if (end === Infinity && this.#sparse) end = this.#windowLength;
