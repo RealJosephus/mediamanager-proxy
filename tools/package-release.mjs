@@ -31,7 +31,7 @@ async function runtimeMetadata(root, revision, container) {
   if (!compatibilityDate || Object.keys(pkg.dependencies ?? {}).length)
     throw new Error('Review Worker compatibility and bundled dependency licenses before packaging');
   let notices = pkg.name + ' ' + pkg.version + '\nLicense: ' + pkg.license + '\nSource: ' + repository
-    + '\n\nThe Node and Worker entry points use platform APIs and ship no third-party JavaScript dependencies.\n\n'
+    + '\n\nThe Node, Bun, Deno and Worker entry points use platform APIs and ship no third-party JavaScript dependencies.\n\n'
     + await readFile(join(root, 'LICENSE'), 'utf8');
   let environment;
   if (container) {
@@ -56,7 +56,8 @@ async function runtimeMetadata(root, revision, container) {
   });
   files.push(...runtimePaths.filter(path => path !== 'src'), noticesName);
   const manifest = { formatVersion: 1, name: pkg.name, version: pkg.version, license: pkg.license,
-    source: { repository, revision }, entryPoints: { node: 'src/node-server.mjs', worker: 'src/worker.mjs' },
+    source: { repository, revision },
+    entryPoints: { node: 'src/node-server.mjs', bun: 'src/serve.mjs', deno: 'src/serve.mjs', worker: 'src/worker.mjs' },
     engines: { node: pkg.engines.node, workerCompatibilityDate: compatibilityDate }, container: environment,
     files: await Promise.all(files.sort().map(file => record(root, file))) };
   await writeManifest(root, manifest);

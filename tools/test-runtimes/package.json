@@ -1,0 +1,8 @@
+{
+  "name": "proxy-linux-test-runtimes",
+  "private": true,
+  "dependencies": {
+    "@deno/linux-x64-glibc": "2.9.9",
+    "@oven/bun-linux-x64": "1.5.0"
+  }
+}

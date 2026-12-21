@@ -64,6 +64,13 @@ jobs:
           cp -r "$work/source/tests" "$work/package/tests"
           ln -s "$GITHUB_WORKSPACE/node_modules" "$work/package/node_modules"
           node --test "$work/package/tests/ffmpeg-mkv-e2e.test.mjs"
+      - name: Verify the packaged Node, Deno and Bun streaming listeners
+        if: runner.os == 'Linux'
+        run: |
+          npm ci --prefix tools/test-runtimes --ignore-scripts --no-audit --no-fund
+          tools/test-runtimes/node_modules/@deno/linux-x64-glibc/deno --version
+          tools/test-runtimes/node_modules/@oven/bun-linux-x64/bin/bun --version
+          node --test "$RUNNER_TEMP/packaged-proxy/package/tests/runtime-listeners.mjs"
       - name: Measure Node and workerd CPU per Cluster in the unpacked release
         if: runner.os == 'Linux'
         run: |

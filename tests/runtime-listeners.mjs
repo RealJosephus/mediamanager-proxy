@@ -1,0 +1,136 @@
+// @ts-check
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { readFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { buildSignedProxyUrl, stripMatroskaClusterBuffer } from '../src/index.mjs';
+import { makeCluster, makeSimpleBlock, makeSubtitleBlockGroup } from './cluster-window.mjs';
+
+const signingSecret = crypto.randomUUID(), sealingSecret = crypto.randomUUID();
+const player = 'https://player.example';
+const env = {
+  HOST: '127.0.0.1', PORT: '0', PROXY_SIGNING_SECRET: signingSecret, PROXY_SEALING_SECRET: sealingSecret,
+  ALLOW_PRIVATE_UPSTREAM: 'true', ALLOWED_ORIGINS: player, CLIENT_PROXY_PUBLIC_URL: '', CLIENT_PROXY_PROFILES: '',
+};
+const root = new URL('../', import.meta.url);
+const manifest = JSON.parse(await readFile(new URL('build-manifest.json', root), 'utf8'));
+const binaries = resolve('tools/test-runtimes/node_modules');
+const listeners = [
+  { runtime: 'node', executable: process.execPath, args: [] },
+  { runtime: 'deno', executable: resolve(binaries, '@deno/linux-x64-glibc/deno'),
+    args: ['run', '--no-prompt', '--no-config', '--allow-net=127.0.0.1', '--allow-env=' + Object.keys(env).join(',')] },
+  { runtime: 'bun', executable: resolve(binaries, '@oven/bun-linux-x64/bin/bun'), args: ['run'] },
+];
+
+const cluster = makeCluster(417, [
+  makeSimpleBlock(1, 0, 192 * 1024, 17), makeSimpleBlock(2, 0, 256 * 1024, 23),
+  makeSubtitleBlockGroup(3, 10, 'subtitle'), makeSimpleBlock(1, 37, 256 * 1024, 42),
+], { withCrcAndPrevSize: true });
+const leading = 513;
+const media = new Uint8Array(leading + cluster.length + 127).fill(11);
+media.set(cluster, leading);
+const bounds = leading + '-' + (leading + cluster.length - 1);
+const validator = '"origin-v1"';
+
+for (const { runtime, executable, args } of listeners) {
+  test(runtime + ' streams the packaged listener with sealed headers, native ranges and cancellable Cluster windows',
+    { timeout: 45_000 }, async t => {
+      const closed = new AbortController();
+      let requests = 0;
+      const source = createServer((request, response) => {
+        requests++;
+        const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? '');
+        if (!range || request.headers.cookie !== 'session=test-only' || request.headers['if-range'] !== validator
+          || request.headers.referer !== 'https://drive.example/' || !['/media', '/cancel'].includes(request.url ?? '')) {
+          response.writeHead(400).end();
+          return;
+        }
+        const start = Number(range[1]), end = Number(range[2]), bytes = media.subarray(start, end + 1);
+        response.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + media.length,
+          'Content-Type': 'video/x-matroska', 'Content-Length': bytes.length, ETag: validator });
+        if (request.method === 'HEAD') { response.end(); return; }
+        if (request.url === '/cancel') {
+          // A streaming listener must deliver the first video block without
+          // waiting for the rest and cancel this outstanding origin read.
+          response.once('close', () => closed.abort());
+          response.write(bytes.subarray(0, 160 * 1024));
+          return;
+        }
+        response.write(bytes.subarray(0, 3));
+        response.end(bytes.subarray(3));
+      });
+      source.listen(0, '127.0.0.1');
+      t.after(() => { source.closeAllConnections(); source.close(); });
+      await once(source, 'listening');
+      const address = source.address();
+      assert.ok(address && typeof address !== 'string');
+      const upstream = 'http://127.0.0.1:' + address.port;
+      const entry = fileURLToPath(new URL(manifest.entryPoints[runtime], root));
+      const child = spawn(executable, [...args, entry], { cwd: root, env: { ...env, DENO_NO_UPDATE_CHECK: '1' } });
+      const exit = once(child, 'close');
+      t.after(async () => { if (child.exitCode === null && !child.signalCode) child.kill(); await exit; });
+      const log = createInterface({ input: child.stdout });
+      let error = '';
+      child.stderr.on('data', chunk => { error += String(chunk).slice(0, 512); });
+      const line = await Promise.race([once(log, 'line').then(([text]) => String(text)), exit.then(() => '')]);
+      assert.match(line, /^MediaManager Proxy listening on http:\/\/127\.0\.0\.1:\d+$/u, runtime + ' failed to start: ' + error);
+      const base = line.split(' ').pop() + '/library/';
+      const signal = AbortSignal.any([t.signal, AbortSignal.timeout(25_000)]);
+      const health = await fetch(base + 'health', { signal });
+      assert.equal(health.status, 200);
+      await health.arrayBuffer();
+      const headers = { Origin: player, 'If-Range': validator };
+      /** @param {string} path */
+      const sign = path => buildSignedProxyUrl({
+        proxyBaseUrl: base, upstreamUrl: upstream + path, signingSecret, sealingSecret, origin: player,
+        sealUpstreamUrl: true, upstreamHeaders: { Cookie: 'session=test-only', Referer: 'https://drive.example/' },
+        keepTracks: [1, 3],
+      });
+      const url = await sign('/media');
+      const denied = await fetch(url, { signal, headers: { Origin: 'https://other.example' } });
+      assert.equal(denied.status, 403);
+      await denied.arrayBuffer();
+      const window = url + '&window=' + bounds;
+      const mixed = await fetch(window, { signal, headers: { ...headers, Range: 'bytes=1-9' } });
+      assert.equal(mixed.status, 400);
+      await mixed.arrayBuffer();
+      assert.equal(requests, 0);
+      for (const method of ['GET', 'HEAD']) {
+        const response = await fetch(url, { method, signal, headers: { ...headers, Range: 'bytes=400-843' } });
+        assert.equal(response.status, 206);
+        assert.equal(response.headers.get('Content-Range'), 'bytes 400-843/' + media.length);
+        assert.equal(response.headers.get('Content-Length'), '444');
+        assert.equal(response.headers.get('ETag'), validator);
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), method === 'HEAD' ? new Uint8Array() : media.slice(400, 844));
+      }
+      for (const sparse of [false, true]) {
+        const response = await fetch(window + (sparse ? '&layout=sparse' : ''), { headers, signal });
+        assert.equal(response.status, 200);
+        assert.equal(response.headers.get('Access-Control-Allow-Origin'), player);
+        assert.equal(response.headers.get('X-Stream-Window-Layout'), sparse ? 'sparse' : null);
+        assert.equal(response.headers.get('X-Stream-Window-Range'), 'bytes ' + bounds + '/' + media.length);
+        assert.equal(response.headers.get('X-Stream-Source-ETag'), validator);
+        assert.equal(response.headers.get('X-Stream-Keep-Tracks'), '1,3');
+        const expected = stripMatroskaClusterBuffer(cluster, [1, 3], { preserveOffsets: sparse }).output;
+        assert.deepEqual(new Uint8Array(await response.arrayBuffer()), expected);
+      }
+      const controller = new AbortController();
+      const pending = await fetch(await sign('/cancel') + '&window=' + bounds + '&layout=sparse', {
+        headers, signal: AbortSignal.any([signal, controller.signal]),
+      });
+      assert.equal(pending.status, 200);
+      const reader = pending.body?.getReader();
+      assert.ok(reader && (await reader.read()).value?.length);
+      assert.equal(closed.signal.aborted, false, 'Origin must stay open while the consumer is reading');
+      const disconnected = once(closed.signal, 'abort', { signal });
+      controller.abort();
+      await disconnected;
+      assert.equal(requests, 5);
+    });
+}
