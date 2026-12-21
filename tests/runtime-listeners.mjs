@@ -25,7 +25,7 @@ const listeners = [
   { runtime: 'node', executable: process.execPath, args: [] },
   { runtime: 'deno', executable: resolve(binaries, '@deno/linux-x64-glibc/deno'),
     args: ['run', '--no-prompt', '--no-config', '--allow-net=127.0.0.1', '--allow-env=' + Object.keys(env).join(',')] },
-  { runtime: 'bun', executable: resolve(binaries, '@oven/bun-linux-x64/bin/bun'), args: ['run'] },
+  { runtime: 'bun', executable: resolve(binaries, '@oven/bun-linux-x64/bin/bun'), args: ['run', '--bun'] },
 ];
 
 const cluster = makeCluster(417, [
@@ -79,7 +79,8 @@ for (const { runtime, executable, args } of listeners) {
       let error = '';
       child.stderr.on('data', chunk => { error += String(chunk).slice(0, 512); });
       const line = await Promise.race([once(log, 'line').then(([text]) => String(text)), exit.then(() => '')]);
-      assert.match(line, /^MediaManager Proxy listening on http:\/\/127\.0\.0\.1:\d+$/u, runtime + ' failed to start: ' + error);
+      assert.match(line, /^MediaManager Proxy \((node|deno|bun)\) listening on http:\/\/127\.0\.0\.1:\d+$/u, runtime + ' failed to start: ' + error);
+      assert.ok(line.includes('(' + runtime + ')'), 'The listener must run on the selected runtime');
       const base = line.split(' ').pop() + '/library/';
       const signal = AbortSignal.any([t.signal, AbortSignal.timeout(25_000)]);
       const health = await fetch(base + 'health', { signal });
@@ -105,7 +106,7 @@ for (const { runtime, executable, args } of listeners) {
         const response = await fetch(url, { method, signal, headers: { ...headers, Range: 'bytes=400-843' } });
         assert.equal(response.status, 206);
         assert.equal(response.headers.get('Content-Range'), 'bytes 400-843/' + media.length);
-        assert.equal(response.headers.get('Content-Length'), '444');
+        assert.equal(response.headers.get('Content-Length'), '444', runtime + ' ' + method + ' range length');
         assert.equal(response.headers.get('ETag'), validator);
         assert.deepEqual(new Uint8Array(await response.arrayBuffer()), method === 'HEAD' ? new Uint8Array() : media.slice(400, 844));
       }

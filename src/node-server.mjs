@@ -2,14 +2,13 @@
 // @ts-check
 
 import { createServer } from 'node:http';
-import { resolve } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { fileURLToPath } from 'node:url';
 import { createProxyFetchHandler } from './proxy-handler.mjs';
 
 /**
- * Start a self-hosted Node.js HTTP server wrapping the WinterCG proxy handler.
+ * Bind the WinterCG handler to node:http on Node.js and Bun. This adapter can
+ * stream a verified Content-Length without buffering an entire range.
  *
  * @param {{
  *   host?: string,
@@ -83,15 +82,16 @@ export function createNodeProxyServer(options = {}) {
   });
 }
 
-const isMain = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+if (import.meta.main) {
   const host = process.env.HOST ?? '0.0.0.0';
   const port = Number(process.env.PORT ?? '8787');
   const server = createNodeProxyServer();
   server.listen(port, host, () => {
     const addr = server.address();
     const actualPort = typeof addr === 'object' && addr ? addr.port : port;
-    process.stdout.write(`MediaManager Proxy listening on http://${host}:${actualPort}\n`);
+    const runtime = 'bun' in process.versions ? 'bun' : 'node';
+    const hostname = host.includes(':') ? '[' + host + ']' : host;
+    process.stdout.write(`MediaManager Proxy (${runtime}) listening on http://${hostname}:${actualPort}\n`);
   });
   for (const sig of ['SIGINT', 'SIGTERM']) {
     process.once(sig, () => {

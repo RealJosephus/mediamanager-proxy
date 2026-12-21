@@ -8,19 +8,14 @@ import { createProxyFetchHandler } from './proxy-handler.mjs';
  *   env: { get(name: string): string | undefined },
  *   serve(options: Address & { onListen(address: Address): void }, handler: FetchHandler): unknown
  * }} DenoRuntime */
-/** @typedef {{
- *   env: Record<string, string | undefined>,
- *   serve(options: Address & { fetch: FetchHandler, idleTimeout: number, development: boolean }): { port: number }
- * }} BunRuntime */
 
 // Use the runtime's Fetch listener directly, including its disconnect signal
 // and response stream. Keep server binding and environment access out of the
 // Worker module graph and the shared request handler.
-const { Deno, Bun } = /** @type {typeof globalThis & { Deno?: DenoRuntime, Bun?: BunRuntime }} */ (globalThis);
-if (!Deno && !Bun) throw new Error('Use Bun or Deno to run this entry point.');
+const { Deno } = /** @type {typeof globalThis & { Deno: DenoRuntime }} */ (globalThis);
 
 /** @param {string} name */
-const read = name => Deno ? Deno.env.get(name) : Bun?.env[name];
+const read = name => Deno.env.get(name);
 const hostname = read('HOST') ?? '0.0.0.0';
 const configuredPort = read('PORT') ?? '8787';
 if (!/^\d{1,5}$/u.test(configuredPort) || Number(configuredPort) > 65535) throw new Error('Invalid proxy port.');
@@ -44,12 +39,7 @@ async function respond(request) {
 /** @param {Address} address */
 function listening(address) {
   const host = address.hostname.includes(':') ? '[' + address.hostname + ']' : address.hostname;
-  console.log('MediaManager Proxy listening on http://' + host + ':' + address.port);
+  console.log('MediaManager Proxy (deno) listening on http://' + host + ':' + address.port);
 }
 
-if (Deno) {
-  Deno.serve({ hostname, port, onListen: listening }, respond);
-} else if (Bun) {
-  const server = Bun.serve({ hostname, port, development: false, idleTimeout: 120, fetch: respond });
-  listening({ hostname, port: server.port });
-}
+Deno.serve({ hostname, port, onListen: listening }, respond);

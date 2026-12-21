@@ -9,10 +9,10 @@ Extract the runtime archive, configure the environment below and run one of thes
 | Runtime | Command |
 | --- | --- |
 | Node.js | `node src/node-server.mjs` |
-| Bun | `bun run src/serve.mjs` |
-| Deno | `deno run --no-prompt --allow-net --allow-env=HOST,PORT,PROXY_SIGNING_SECRET,PROXY_SEALING_SECRET,CLIENT_PROXY_PUBLIC_URL,CLIENT_PROXY_PROFILES,ALLOWED_ORIGINS,ALLOW_PRIVATE_UPSTREAM src/serve.mjs` |
+| Bun | `bun run --bun src/node-server.mjs` |
+| Deno | `deno run --no-prompt --allow-net --allow-env=HOST,PORT,PROXY_SIGNING_SECRET,PROXY_SEALING_SECRET,CLIENT_PROXY_PUBLIC_URL,CLIENT_PROXY_PROFILES,ALLOWED_ORIGINS,ALLOW_PRIVATE_UPSTREAM src/deno-server.mjs` |
 
-The [Bun](https://bun.com/docs/runtime/http/server) and [Deno](https://docs.deno.com/api/deno/http-server/) listeners forward the incoming Request and stream the returned Response directly. For fixed origins, limit Deno network access to the listener and all approved upstream addresses. The runtime package contains no third-party JavaScript dependencies. Linux CI installs pinned runtime binaries separately and exercises the packaged entry points against an HTTP media origin.
+Node and Bun share the HTTP adapter to preserve `Content-Length` on streamed ranges. [Bun's `--bun` flag](https://bun.com/docs/runtime#bun) runs the script using Bun even with a Node shebang. The [Deno listener](https://docs.deno.com/api/deno/http-server/) forwards the incoming Request and streams the returned Response directly. For fixed origins, limit Deno network access to the listener and all approved upstream addresses. The runtime package contains no third-party JavaScript dependencies. Linux CI installs pinned runtime binaries separately and exercises the packaged entry points against an HTTP media origin.
 
 ## Enable a Jellyfin or Emby profile
 

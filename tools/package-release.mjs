@@ -57,7 +57,7 @@ async function runtimeMetadata(root, revision, container) {
   files.push(...runtimePaths.filter(path => path !== 'src'), noticesName);
   const manifest = { formatVersion: 1, name: pkg.name, version: pkg.version, license: pkg.license,
     source: { repository, revision },
-    entryPoints: { node: 'src/node-server.mjs', bun: 'src/serve.mjs', deno: 'src/serve.mjs', worker: 'src/worker.mjs' },
+    entryPoints: { node: 'src/node-server.mjs', bun: 'src/node-server.mjs', deno: 'src/deno-server.mjs', worker: 'src/worker.mjs' },
     engines: { node: pkg.engines.node, workerCompatibilityDate: compatibilityDate }, container: environment,
     files: await Promise.all(files.sort().map(file => record(root, file))) };
   await writeManifest(root, manifest);
