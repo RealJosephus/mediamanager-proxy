@@ -60,6 +60,70 @@ test('a range cannot complete until the origin has ended cleanly', async () => {
   assert.deepEqual(new Uint8Array(await new Response(one).arrayBuffer()), Uint8Array.of(0));
 });
 
+test('a complete Cluster cannot disguise a truncated or oversized full-file strip', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  const cluster = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x8a, 0xe7, 0x81, 0,
+    0xa3, 0x85, 0x81, 0, 0, 0x80, 0xaa);
+  for (const count of [1, 2, 3]) {
+    const result = await handle(new Request(address), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async () => new Response(new ReadableStream({
+        start(controller) { controller.enqueue(cluster); controller.enqueue(cluster); controller.close(); },
+      }), { headers: { 'Content-Length': String(count * cluster.length), 'X-Stream-Stripped-Bytes': '0' } }),
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.headers.get('X-Stream-Raw-Bytes'), String(count * cluster.length));
+    if (count === 2) {
+      const output = [...cluster.slice(0, 4), 1, ...Array(7).fill(0xff), ...cluster.slice(5)];
+      assert.deepEqual(new Uint8Array(await result.arrayBuffer()), Uint8Array.from([...output, ...output]));
+    } else await assert.rejects(result.arrayBuffer(), count === 3 ? /Incomplete media range/ : /Oversized media range/);
+  }
+});
+
+test('raw reads and filtering never relabel an already transformed origin as original media', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) for (const mode of ['file', 'range', 'window']) {
+    const request = new Request(address + (mode === 'window' ? '&window=0-4' : ''), {
+      method, headers: mode === 'range' ? { Range: 'bytes=0-4' } : {},
+    });
+    for (const [name, value] of [['X-Stream-Source-ETag', '"old"'], ['X-Stream-Raw-Bytes', '5'],
+      ['X-Stream-Stripped-Tracks', '3'], ['X-Stream-Stripped-Bytes', '1'], ['X-Stream-Window-Layout', 'sparse'],
+      ['X-Stream-Keep-Tracks', '1'], ['X-Stream-Retained-Bytes', '5']]) {
+      let cancelled = false;
+      const result = await handle(request, {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
+          status: mode === 'file' ? 200 : 206, headers: { [name]: value, 'Content-Length': '5',
+            ...(mode === 'file' ? {} : { 'Content-Range': 'bytes 0-4/5' }) },
+        }),
+      });
+      assert.equal(result.status, 502);
+      assert.equal(cancelled, true);
+      assert.equal(result.headers.has(name), false);
+    }
+  }
+});
+
+test('a successful storage operation must actually supply a media representation', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  for (const status of [200, 202, 204, 205]) {
+    const result = await handle(new Request(address), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async () => new Response(null, { status, headers: { 'Content-Length': '8' } }),
+    });
+    assert.equal(result.status, 502);
+  }
+});
+
 test('a multipart body cannot supply a single range or an entire media file', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',

@@ -2,6 +2,18 @@
 
 const byteRequest = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/iu;
 
+const transformHeaders = ['X-Stream-Raw-Bytes', 'X-Stream-Retained-Bytes', 'X-Stream-Stripped-Tracks',
+  'X-Stream-Keep-Tracks', 'X-Stream-Window-Range', 'X-Stream-Window-Layout',
+  'X-Stream-Source-ETag', 'X-Stream-Source-Last-Modified'];
+
+/** Raw passthroughs may report zero stripped bytes. Other transform metadata
+ * means these bytes cannot be addressed as offsets in the original file.
+ * @param {Headers} headers */
+export function hasMediaTransform(headers) {
+  return (headers.get('X-Stream-Stripped-Bytes') ?? '0') !== '0'
+    || transformHeaders.some(name => headers.has(name));
+}
+
 /** @param {unknown} value */
 export function mediaModificationDate(value) {
   if (typeof value !== 'string') return;

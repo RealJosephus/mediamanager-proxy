@@ -1,6 +1,6 @@
 // @ts-check
 
-import { confirmsEndOfMedia, exactMediaBody, matchesMediaValidator, mediaModificationDate, mediaRangeLength } from './media-range.mjs';
+import { confirmsEndOfMedia, exactMediaBody, hasMediaTransform, matchesMediaValidator, mediaModificationDate, mediaRangeLength } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
@@ -371,7 +371,7 @@ export function createProxyFetchHandler() {
     if (upstreamRes.status === 416 && !clientRange?.includes(',')) {
       // Upstream error documents can include private storage details. Keep only the verified length.
       await upstreamRes.body?.cancel();
-      if (windowBounds || !matchesMediaValidator(clientIfRange, upstreamRes.headers)
+      if (windowBounds || hasMediaTransform(upstreamRes.headers) || !matchesMediaValidator(clientIfRange, upstreamRes.headers)
         || !confirmsEndOfMedia(upstreamHeaders.get('Range'), upstreamRes.headers))
         return new Response(null, { status: 502, headers: corsHeaders });
       outHeaders.set('Content-Range', /** @type {string} */ (contentRange));
@@ -381,11 +381,13 @@ export function createProxyFetchHandler() {
     }
     // Storage error pages can echo a signed URL, a filesystem path or credentials.
     // Preserve the status for playback recovery, but never relay the document.
-    if (!upstreamRes.ok || ticket.profileGrant && upstreamRes.status !== 206) {
+    if (upstreamRes.status !== 206 && (ticket.profileGrant || upstreamRes.status !== 200)
+      || hasMediaTransform(upstreamRes.headers)) {
       await upstreamRes.body?.cancel();
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }
-    if (upstreamContentLength !== null && !/^\d+$/u.test(upstreamContentLength)) {
+    if (upstreamContentLength !== null && !/^\d+$/u.test(upstreamContentLength)
+      || request.method !== 'HEAD' && !upstreamRes.body && upstreamContentLength !== '0') {
       await upstreamRes.body?.cancel();
       return new Response(null, { status: 502, headers: corsHeaders });
     }
@@ -462,7 +464,12 @@ export function createProxyFetchHandler() {
 
     const { stream } = createMatroskaStripStream({ keepTracks, preserveOffsets: layout === 'sparse',
       windowLength: windowBounds ? windowBounds.end - windowBounds.start + 1 : undefined });
-    const strippedBody = /** @type {ReadableStream<Uint8Array>} */ (upstreamRes.body).pipeThrough(stream);
+    // The parser validates a window's exact extent. For an entire file, a
+    // truncated response can still finish on a structurally valid Cluster.
+    const raw = /** @type {ReadableStream<Uint8Array>} */ (upstreamRes.body);
+    const input = !windowBounds && upstreamContentLength !== null
+      ? exactMediaBody(raw, BigInt(upstreamContentLength)) : raw;
+    const strippedBody = input.pipeThrough(stream);
     return new Response(strippedBody, {
       status: 200,
       headers: outHeaders,
