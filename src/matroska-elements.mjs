@@ -1,0 +1,226 @@
+// @ts-check
+
+export const ID_SEGMENT = 0x18538067;
+export const ID_CLUSTER = 0x1f43b675;
+const ID_SEEK_HEAD = 0x114d9b74;
+const ID_INFO = 0x1549a966;
+const ID_TRACKS = 0x1654ae6b;
+const ID_CUES = 0x1c53bb6b;
+const ID_ATTACHMENTS = 0x1941a469;
+const ID_CHAPTERS = 0x1043a770;
+const ID_TAGS = 0x1254c367;
+
+export const ID_CLUSTER_TIMESTAMP = 0xe7;
+export const ID_CLUSTER_SILENT_TRACKS = 0x5854;
+export const ID_CLUSTER_POSITION = 0xa7;
+export const ID_CLUSTER_PREV_SIZE = 0xab;
+const ID_SIMPLE_BLOCK = 0xa3;
+export const ID_BLOCK_GROUP = 0xa0;
+export const ID_BLOCK = 0xa1;
+export const ID_BLOCK_VIRTUAL = 0xa2;
+export const ID_ENCRYPTED_BLOCK = 0xaf;
+export const ID_CRC32 = 0xbf;
+export const ID_VOID = 0xec;
+export const CLUSTER_CHILDREN = new Set([ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
+  ID_CLUSTER_PREV_SIZE, ID_SIMPLE_BLOCK, ID_BLOCK_GROUP]);
+
+// A stream consumer can transfer the buffer of an emitted header.
+export const segmentHeader = () => new Uint8Array([
+  0x18, 0x53, 0x80, 0x67,
+  0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+]);
+
+export const clusterHeader = () => new Uint8Array([
+  0x1f, 0x43, 0xb6, 0x75,
+  0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+]);
+
+export const TOP_LEVEL_4BYTE_IDS = new Set([
+  0x1a45dfa3, ID_SEGMENT, ID_CLUSTER, ID_SEEK_HEAD, ID_INFO, ID_TRACKS, ID_CUES, ID_ATTACHMENTS, ID_CHAPTERS, ID_TAGS,
+]);
+
+/**
+ * @param {number} firstByte
+ * @returns {number}
+ */
+export function vintWidth(firstByte) {
+  if (firstByte <= 0 || firstByte > 0xff) return 0;
+  return Math.clz32(firstByte) - 23;
+}
+
+/**
+ * @param {Uint8Array} buf
+ * @param {number} offset
+ * @param {number} available
+ * @param {number} maxWidth
+ * @returns {{ id: number, width: number } | null}
+ */
+function tryReadEbmlId(buf, offset, available, maxWidth = 4) {
+  if (available < 1) return null;
+  const first = buf[offset];
+  const width = vintWidth(first);
+  if (width === 0 || width > maxWidth) {
+    throw new Error(`Invalid EBML element ID leading byte 0x${first.toString(16)} at header boundary.`);
+  }
+  if (available < width) return null;
+  let id = 0;
+  for (let i = 0; i < width; i++) id = id * 256 + buf[offset + i];
+  return { id, width };
+}
+
+/**
+ * @param {Uint8Array} buf
+ * @param {number} offset
+ * @param {number} available
+ * @param {boolean} allowUnknown
+ * @param {number} maxWidth
+ * @returns {{ value: number, width: number, unknown: boolean } | null}
+ */
+function tryReadVintValue(buf, offset, available, allowUnknown, maxWidth = 8) {
+  if (available < 1) return null;
+  const first = buf[offset];
+  const width = vintWidth(first);
+  if (width === 0 || width > maxWidth) {
+    throw new Error(`Invalid EBML VINT leading byte 0x${first.toString(16)}.`);
+  }
+  if (available < width) return null;
+  const mask = (1 << (8 - width)) - 1;
+  let big = BigInt(first & mask);
+  let allOnes = (first & mask) === mask;
+  for (let i = 1; i < width; i++) {
+    const b = buf[offset + i];
+    big = (big << 8n) | BigInt(b);
+    if (b !== 0xff) allOnes = false;
+  }
+  if (allowUnknown && allOnes) {
+    return { value: Number.POSITIVE_INFINITY, width, unknown: true };
+  }
+  return { value: Number(big), width, unknown: false };
+}
+
+/** @param {Uint8Array} bytes @param {number} at
+ * @param {number} position @param {boolean} inGroup @param {boolean} inCluster */
+export function readElementHeader(bytes, at, position, inGroup, inCluster) {
+  const available = bytes.length - at;
+  const id = tryReadEbmlId(bytes, at, available);
+  if (!id) return;
+  const size = tryReadVintValue(bytes, at + id.width, available - id.width, true);
+  if (!size) return;
+  let length = id.width + size.width;
+  const end = position + length + size.value;
+  let track;
+  if (inGroup ? id.id === ID_BLOCK : inCluster && id.id === ID_SIMPLE_BLOCK) {
+    const number = tryReadVintValue(bytes, at + length, available - length, false);
+    if (!number) return;
+    track = number.value;
+    length += number.width + 3;
+    if (!Number.isSafeInteger(track) || !track || position + length >= end) throw Error('Invalid Cluster block header.');
+    if (available < length) return;
+  }
+  return { id: id.id, end, length, track };
+}
+
+/**
+ * @param {readonly Uint8Array[]} parts
+ * @param {number} totalLength
+ * @returns {Uint8Array}
+ */
+export function concatUint8Arrays(parts, totalLength) {
+  const out = new Uint8Array(totalLength);
+  let pos = 0;
+  for (const part of parts) {
+    out.set(part, pos);
+    pos += part.byteLength;
+  }
+  return out;
+}
+
+// Only headers and metadata that precede a track decision may span input
+// chunks in memory. An undecidable window must fall back to the original file.
+const prefixLimit = 64 * 1024;
+export class Prefix {
+  #bytes = new Uint8Array(0);
+  length = 0;
+  /** @param {Uint8Array} part */
+  append(part) {
+    const end = this.length + part.length;
+    if (end > prefixLimit) throw Error('Matroska Cluster metadata exceeds the track probe budget.');
+    if (end > this.#bytes.length) {
+      const next = new Uint8Array(Math.min(prefixLimit, Math.max(end, 64, 2 * this.#bytes.length)));
+      next.set(this.#bytes);
+      this.#bytes = next;
+    }
+    this.#bytes.set(part, this.length);
+    this.length = end;
+  }
+  take() {
+    const bytes = this.#bytes.subarray(0, this.length);
+    this.clear();
+    return bytes;
+  }
+  clear() { this.length = 0; this.#bytes = new Uint8Array(0); }
+}
+
+// RFC 9559 section 10.3. Only the lace header needs inspection. In particular,
+// an Xiph size can cross arbitrarily many chunks, so do not buffer the table.
+export class BlockLace {
+  #mode;
+  #remaining;
+  #sizes = -1;
+  #previous = 0;
+  #size = 0;
+  #continuation = 0;
+  #vint = 0n;
+
+  /** @param {number} mode @param {number} length */
+  constructor(mode, length) {
+    this.#mode = mode;
+    this.#remaining = length;
+  }
+
+  /** @param {Uint8Array} bytes @param {number} start @param {number} end */
+  read(bytes, start, end) {
+    while (start < end) {
+      const byte = bytes[start++];
+      this.#remaining--;
+      if (this.#sizes < 0) {
+        this.#sizes = byte;
+        if (!byte || this.#remaining <= byte) throw Error('Invalid Cluster lace count.');
+        if (this.#mode === 2) {
+          if (this.#remaining % (byte + 1)) throw Error('Unequal fixed Cluster frames.');
+          return true;
+        }
+        continue;
+      }
+      if (this.#remaining < this.#sizes + 1) throw Error('Incomplete Cluster lace.');
+      if (this.#mode === 1) {
+        this.#size += byte;
+        if (byte === 255) continue;
+      } else {
+        if (!this.#continuation) {
+          const width = vintWidth(byte);
+          if (!width) throw Error('Invalid Cluster lace VINT.');
+          this.#continuation = width - 1;
+          this.#vint = BigInt(byte & (255 >> width)) << BigInt(8 * this.#continuation);
+          // Subtract the bias before converting to Number. An eight-byte
+          // signed VINT can encode a small delta outside Number's exact range.
+          if (this.#previous) this.#vint -= (1n << BigInt(7 * width - 1)) - 1n;
+        } else {
+          this.#continuation--;
+          this.#vint += BigInt(byte) << BigInt(8 * this.#continuation);
+        }
+        if (this.#continuation) continue;
+        this.#size = this.#previous + Number(this.#vint);
+      }
+      if (!Number.isSafeInteger(this.#size) || this.#size < 1 || this.#size > this.#remaining - this.#sizes) {
+        throw Error('Invalid Cluster lace frame size.');
+      }
+      this.#remaining -= this.#size;
+      this.#previous = this.#size;
+      this.#size = 0;
+      this.#sizes--;
+      if (!this.#sizes) return true;
+    }
+    return false;
+  }
+}

@@ -10,6 +10,29 @@ import {
   stripMatroskaClusterBuffer,
 } from '../src/index.mjs';
 
+test('transferring generated headers cannot detach a second Cluster or another response', () => {
+  const cluster = makeCluster(0, [makeSimpleBlock(1, 0, 800, 0x11)]);
+  const segment = makeElement([0x18, 0x53, 0x80, 0x67], concatUint8Arrays([cluster, cluster], 2 * cluster.length));
+  const expected = stripMatroskaClusterBuffer(segment, [1]);
+  for (let response = 0; response < 2; response++) {
+    const parser = new MatroskaClusterStripper([1]);
+    /** @type {Uint8Array[]} */
+    const output = [];
+    let transferred = 0;
+    parser.push(segment, part => {
+      if (part.length === 12 && (part[0] === 0x18 || part[0] === 0x1f)) {
+        assert.ok(part.buffer instanceof ArrayBuffer);
+        output.push(structuredClone(part, { transfer: [part.buffer] }));
+        transferred++;
+      } else output.push(part);
+    });
+    parser.finish();
+    assert.equal(transferred, 3);
+    assert.deepEqual(parser.stats(), expected.stats);
+    assert.deepEqual(concatUint8Arrays(output, parser.stats().retainedBytes), expected.output);
+  }
+});
+
 test('strips unselected SimpleBlock and BlockGroup tracks identically across 1-byte, 7-byte, and whole-buffer chunks', async () => {
   const ebmlHeader = makeElement([0x1a, 0x45, 0xdf, 0xa3], new Uint8Array([0x42, 0x86, 0x81, 0x01]));
   const infoEl = makeElement([0x15, 0x49, 0xa9, 0x66], new Uint8Array([0x2a, 0xd7, 0xb1, 0x83, 0x0f, 0x42, 0x40]));

@@ -52,6 +52,7 @@ const edge = new Miniflare({ cf: false, workers: [{ config: {
     'tests/benchmark.mjs': { type: 'esm', contents: worker },
     'tests/cluster-window.mjs': { type: 'esm', contents: await readFile(new URL('./cluster-window.mjs', import.meta.url), 'utf8') },
     'src/ebml-strip.mjs': { type: 'esm', contents: await readFile(new URL('../src/ebml-strip.mjs', import.meta.url), 'utf8') },
+    'src/matroska-elements.mjs': { type: 'esm', contents: await readFile(new URL('../src/matroska-elements.mjs', import.meta.url), 'utf8') },
   } },
 } }] });
 
