@@ -66,7 +66,7 @@ Web and PWA decoder playback can strip unselected **embedded audio** from finite
 
 Use the strong ETag from the first range as the If-Range validator. On origins with only a Last-Modified date, send the exact HTTP date. Each Cluster response carries the original file length in X-Stream-Window-Range and the available source validators in X-Stream-Source-ETag and X-Stream-Source-Last-Modified. Check those values before using any transformed bytes.
 
-An upstream server must send the original file bytes. A raw relay can report `X-Stream-Stripped-Bytes: 0`. The proxy rejects responses that carry track selection, window coordinates or other evidence of prior filtering. When the origin declares the full file length, filtering checks the byte count even if the transfer ends at a valid Cluster boundary.
+An upstream server must send the original file bytes. A raw relay can report `X-Stream-Stripped-Bytes: 0`. The proxy rejects responses that carry track selection, window coordinates or other evidence of prior filtering. Full-file filtering checks both the HTTP byte count and each finite Segment boundary when declared. A chunked transfer ending between Clusters can still be incomplete. The sequential output omits stale Segment checksums, SeekHeads and Cues. Read the original index via raw ranges for seeking.
 
 Every closed `window` covers one complete Cluster with a timestamp and an explicit track selection. Both layouts check element sizes and BlockGroup boundaries as bytes arrive, including the children of removed groups. A second Cluster, partial child, duplicate Block or more than 64 KiB of metadata before a group's Block fails the stream. Discard incomplete responses and read the original range.
 

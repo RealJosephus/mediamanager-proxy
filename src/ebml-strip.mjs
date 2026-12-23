@@ -4,7 +4,7 @@ import {
   ID_SEGMENT, ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
   ID_CLUSTER_PREV_SIZE, ID_BLOCK_GROUP, ID_BLOCK, ID_BLOCK_VIRTUAL, ID_ENCRYPTED_BLOCK,
   ID_CRC32, ID_VOID, CLUSTER_CHILDREN, segmentHeader, clusterHeader, TOP_LEVEL_4BYTE_IDS,
-  BlockLace, readElementHeader, Prefix, concatUint8Arrays,
+  BlockLace, readElementHeader, Prefix, concatUint8Arrays, SegmentBounds, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
 export { concatUint8Arrays };
 export { vintWidth } from './matroska-elements.mjs';
@@ -33,6 +33,7 @@ export class MatroskaClusterStripper {
   #lace;
   #scratchLen = 0;
   #position = 0;
+  #segment = new SegmentBounds();
   #payloadEnd = 0;
   /** @type {boolean | Prefix} */
   #destination = false;
@@ -69,6 +70,7 @@ export class MatroskaClusterStripper {
   }
 
   finish() {
+    if (this.#segment.end !== Infinity && this.#position < this.#segment.end) throw Error('Incomplete Matroska Segment.');
     if (this.#scratchLen || this.#payloadEnd > this.#position || this.#groupEnd
       || this.#clusterEnd && this.#clusterEnd !== Infinity
       || this.#windowLength !== undefined && (this.#position !== this.#windowLength || this.#clustersEmitted !== 1)) {
@@ -87,7 +89,7 @@ export class MatroskaClusterStripper {
   }
 
   #closeCluster() {
-    if (this.#windowLength !== undefined && !this.#timestamp) throw Error('Missing Cluster timestamp.');
+    if (!this.#timestamp) throw Error('Missing Cluster timestamp.');
     // Suppress blockless Clusters in a continuous stream. Indexed responses
     // always retain their timestamp, even if all media blocks were removed.
     this.#strippedBytes += this.#clusterHeaderBytes + this.#clusterPrefix.length;
@@ -170,6 +172,7 @@ export class MatroskaClusterStripper {
         this.#scratchLen = 0;
         const start = this.#position;
         this.#position += length;
+        if (this.#windowLength === undefined) this.#segment.accept(id, start, this.#position, end);
         if (!this.#groupEnd && this.#clusterEnd === Infinity && TOP_LEVEL_4BYTE_IDS.has(id)) this.#closeCluster();
         // Never forward an unclassified frame as metadata of a retained track.
         // Omitted groups also need validation even after seeing their Block.
@@ -189,8 +192,9 @@ export class MatroskaClusterStripper {
             if (this.#windowLength !== undefined) openCluster();
           } else {
             if (!Number.isSafeInteger(end)) throw Error('Invalid Segment child size.');
-            output(header);
-            this.#destination = true;
+            this.#destination = !STALE_SEGMENT_FIELDS.has(id);
+            if (this.#destination) output(header);
+            else omit(end - start);
             this.#payloadEnd = end;
           }
         } else {
@@ -240,7 +244,7 @@ export class MatroskaClusterStripper {
         if (this.#groupKeep === undefined) throw Error('Missing Block in Cluster group.');
         this.#groupEnd = 0;
       }
-      if (this.#position === this.#clusterEnd) {
+      if (this.#position === this.#clusterEnd || this.#clusterEnd === Infinity && this.#position === this.#segment.end) {
         flushGap();
         this.#closeCluster();
       }

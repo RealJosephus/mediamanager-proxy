@@ -2,6 +2,7 @@
 
 export const ID_SEGMENT = 0x18538067;
 export const ID_CLUSTER = 0x1f43b675;
+const ID_EBML = 0x1a45dfa3;
 const ID_SEEK_HEAD = 0x114d9b74;
 const ID_INFO = 0x1549a966;
 const ID_TRACKS = 0x1654ae6b;
@@ -36,8 +37,31 @@ export const clusterHeader = () => new Uint8Array([
 ]);
 
 export const TOP_LEVEL_4BYTE_IDS = new Set([
-  0x1a45dfa3, ID_SEGMENT, ID_CLUSTER, ID_SEEK_HEAD, ID_INFO, ID_TRACKS, ID_CUES, ID_ATTACHMENTS, ID_CHAPTERS, ID_TAGS,
+  ID_EBML, ID_SEGMENT, ID_CLUSTER, ID_SEEK_HEAD, ID_INFO, ID_TRACKS, ID_CUES, ID_ATTACHMENTS, ID_CHAPTERS, ID_TAGS,
 ]);
+
+// Streaming output changes byte offsets and checksums. Raw ranges still
+// carry the original index, including any per-track cue positions.
+export const STALE_SEGMENT_FIELDS = new Set([ID_SEEK_HEAD, ID_CUES, ID_CRC32]);
+
+export class SegmentBounds {
+  end = Infinity;
+
+  /** @param {number} id @param {number} start @param {number} payload @param {number} end */
+  accept(id, start, payload, end) {
+    if (end !== Infinity && !Number.isSafeInteger(end)) throw Error('Invalid Matroska Segment offset.');
+    if (start >= this.end) {
+      if (id !== ID_SEGMENT && id !== ID_EBML && id !== ID_VOID) throw Error('Element outside Matroska Segment.');
+    } else if (this.end !== Infinity) {
+      // Only a Cluster may inherit the end of its containing Segment.
+      if (id === ID_SEGMENT || id === ID_EBML || payload > this.end
+        || end > this.end && !(id === ID_CLUSTER && end === Infinity)) {
+        throw Error('Invalid Matroska Segment boundary.');
+      }
+    }
+    if (id === ID_SEGMENT) this.end = end;
+  }
+}
 
 /**
  * @param {number} firstByte
