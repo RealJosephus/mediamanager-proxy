@@ -134,6 +134,70 @@ class Prefix {
   clear() { this.length = 0; this.#bytes = new Uint8Array(0); }
 }
 
+// RFC 9559 section 10.3. Only the lace header needs inspection. In particular,
+// an Xiph size can cross arbitrarily many chunks, so do not buffer the table.
+class BlockLace {
+  #mode;
+  #remaining;
+  #sizes = -1;
+  #previous = 0;
+  #size = 0;
+  #continuation = 0;
+  #vint = 0n;
+
+  /** @param {number} mode @param {number} length */
+  constructor(mode, length) {
+    this.#mode = mode;
+    this.#remaining = length;
+  }
+
+  /** @param {Uint8Array} bytes @param {number} start @param {number} end */
+  read(bytes, start, end) {
+    while (start < end) {
+      const byte = bytes[start++];
+      this.#remaining--;
+      if (this.#sizes < 0) {
+        this.#sizes = byte;
+        if (!byte || this.#remaining <= byte) throw Error('Invalid Cluster lace count.');
+        if (this.#mode === 2) {
+          if (this.#remaining % (byte + 1)) throw Error('Unequal fixed Cluster frames.');
+          return true;
+        }
+        continue;
+      }
+      if (this.#remaining < this.#sizes + 1) throw Error('Incomplete Cluster lace.');
+      if (this.#mode === 1) {
+        this.#size += byte;
+        if (byte === 255) continue;
+      } else {
+        if (!this.#continuation) {
+          const width = vintWidth(byte);
+          if (!width) throw Error('Invalid Cluster lace VINT.');
+          this.#continuation = width - 1;
+          this.#vint = BigInt(byte & (255 >> width)) << BigInt(8 * this.#continuation);
+          // Subtract the bias before converting to Number. An eight-byte
+          // signed VINT can encode a small delta outside Number's exact range.
+          if (this.#previous) this.#vint -= (1n << BigInt(7 * width - 1)) - 1n;
+        } else {
+          this.#continuation--;
+          this.#vint += BigInt(byte) << BigInt(8 * this.#continuation);
+        }
+        if (this.#continuation) continue;
+        this.#size = this.#previous + Number(this.#vint);
+      }
+      if (!Number.isSafeInteger(this.#size) || this.#size < 1 || this.#size > this.#remaining - this.#sizes) {
+        throw Error('Invalid Cluster lace frame size.');
+      }
+      this.#remaining -= this.#size;
+      this.#previous = this.#size;
+      this.#size = 0;
+      this.#sizes--;
+      if (!this.#sizes) return true;
+    }
+    return false;
+  }
+}
+
 export class MatroskaClusterStripper {
   /** @type {ReadonlySet<number>} */
   #keepTracks;
@@ -141,8 +205,10 @@ export class MatroskaClusterStripper {
   #windowLength;
   #sparse;
   #pendingGap = 0;
-  // EBML ID, length and optional block track VINT.
-  #scratch = new Uint8Array(4 + 8 + 8);
+  // EBML ID, length and optional block track VINT, timecode and flags.
+  #scratch = new Uint8Array(4 + 8 + 8 + 3);
+  /** @type {BlockLace | undefined} */
+  #lace;
   #scratchLen = 0;
   #position = 0;
   #payloadEnd = 0;
@@ -222,8 +288,9 @@ export class MatroskaClusterStripper {
       const number = tryReadVintValue(bytes, at + length, available - length, false);
       if (!number) return;
       track = number.value;
-      length += number.width;
-      if (!Number.isSafeInteger(track) || !track || this.#position + length + 3 >= end) throw Error('Invalid Cluster block header.');
+      length += number.width + 3;
+      if (!Number.isSafeInteger(track) || !track || this.#position + length >= end) throw Error('Invalid Cluster block header.');
+      if (available < length) return;
     }
     return { id: id.id, end, length, track };
   }
@@ -269,6 +336,10 @@ export class MatroskaClusterStripper {
     while (offset < chunk.length) {
       if (this.#position < this.#payloadEnd) {
         const take = Math.min(chunk.length - offset, this.#payloadEnd - this.#position);
+        if (this.#lace) {
+          if (this.#lace.read(chunk, offset, offset + take)) this.#lace = undefined;
+          else if (this.#position + take === this.#payloadEnd) throw Error('Incomplete Cluster lace.');
+        }
         if (this.#destination) write(chunk.subarray(offset, offset + take));
         offset += take;
         this.#position += take;
@@ -330,6 +401,8 @@ export class MatroskaClusterStripper {
             this.#groupPrefix.append(header);
           } else {
             if (track !== undefined) {
+              const mode = (header[length - 1] >> 1) & 3;
+              if (mode) this.#lace = new BlockLace(mode, end - this.#position);
               const keep = this.#keepTracks.has(track);
               if (this.#groupEnd && this.#groupKeep !== undefined) throw Error('Duplicate Block in Cluster group.');
               if (keep) {

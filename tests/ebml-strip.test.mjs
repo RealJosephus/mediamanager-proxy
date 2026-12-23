@@ -233,6 +233,39 @@ test('BlockGroup frames stream without copying and retain trailing metadata only
   }
 });
 
+test('Xiph, fixed and EBML laces span chunks without rewriting selected frame bytes', async () => {
+  const laces = [
+    Uint8Array.of(2, 2, 255, 0, 3, ...new Uint8Array(259)),
+    Uint8Array.of(4, 2, 1, 2, 3, 4, 5, 6),
+    Uint8Array.of(6, 3, 0x84, 0xbd, 0xc0, ...new Uint8Array(10)),
+    // Two equal frames followed by a third. The zero delta uses eight octets.
+    Uint8Array.of(6, 2, 0x81, 1, 0x7f, 255, 255, 255, 255, 255, 255, 4, 5, 6),
+  ];
+  for (const lace of laces) {
+    const simple = makeElement([0xa3], Uint8Array.of(0x81, 0, 0, ...lace));
+    const group = makeElement([0xa0], makeElement([0xa1], Uint8Array.of(0x81, 0, 0, ...lace)));
+    const cluster = makeCluster(0, [simple, group]);
+    for (const step of [1, 5, cluster.length]) for (const sparse of [false, true]) {
+      const result = await windowResponse(cluster, step, sparse);
+      assert.deepEqual(result.slice(16), Uint8Array.of(...simple, ...group));
+    }
+  }
+});
+
+test('both layouts reject malformed frame sizes even in unselected block groups', async () => {
+  const broken = [[4, 0, 1], [4, 2, 1, 2, 3, 4], [2, 1, 0, 1, 2], [2, 1, 255, 255], [2, 1, 2, 1, 2],
+    [6, 1, 0, 1, 2], [6, 1, 0x10, 0, 1], [6, 2, 0x81, 0xbe, 1, 2, 3], [6, 2, 0x81, 0xc2, 1, 2, 3]];
+  for (const lace of broken) for (const track of [1, 2]) {
+    const data = Uint8Array.of(0x80 | track, 0, 0, ...lace);
+    for (const block of [makeElement([0xa3], data), makeElement([0xa0], makeElement([0xa1], data))]) {
+      const bytes = makeCluster(0, [block, makeSimpleBlock(1, 1, 12, 1)]);
+      for (const step of [1, bytes.length]) for (const sparse of [false, true]) {
+        await assert.rejects(windowResponse(bytes, step, sparse), /Cluster/);
+      }
+    }
+  }
+});
+
 test('rejects empty keepTracks configuration', () => {
   assert.throws(() => new MatroskaClusterStripper([]), /keepTracks/);
 });
