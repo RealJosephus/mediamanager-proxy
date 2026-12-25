@@ -1,6 +1,7 @@
 // @ts-check
 
-import { confirmsEndOfMedia, exactMediaBody, hasMediaTransform, matchesMediaValidator, mediaModificationDate, mediaRangeLength } from './media-range.mjs';
+import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
+  mediaModificationDate, mediaRangeLength, requestBody } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
@@ -169,13 +170,13 @@ function allowedUpstream(url, allowPrivate) {
 async function fetchUpstream(fetchImpl, initial, request, headers, allowPrivate) {
   let url = initial, forward = headers;
   for (let hop = 0; hop <= 5; hop++) {
-    /** @type {RequestInit & { cf: { cacheEverything: boolean } }} */
+    /** @type {RequestInit & { signal: AbortSignal; cf: { cacheEverything: boolean } }} */
     const options = { method: request.method, headers: forward, redirect: 'manual', signal: request.signal,
       cf: { cacheEverything: false } };
-    const response = await fetchImpl(url.href, options);
+    const response = await fetchForRequest(fetchImpl, url.href, options);
     const location = response.headers.get('Location');
     if (!location || ![301, 302, 303, 307, 308].includes(response.status)) return response;
-    await response.body?.cancel();
+    discardResponse(response);
     const next = new URL(location, url);
     if (!allowedUpstream(next, allowPrivate) || url.protocol === 'https:' && next.protocol !== 'https:') {
       throw new Error('Rejected upstream redirect.');
@@ -350,7 +351,7 @@ export function createProxyFetchHandler() {
     let upstreamRes;
     try {
       upstreamRes = ticket.profileGrant
-        ? await fetchImpl(upstreamUrl, { method: request.method, headers: upstreamHeaders, redirect: 'manual',
+        ? await fetchForRequest(fetchImpl, upstreamUrl, { method: request.method, headers: upstreamHeaders, redirect: 'manual',
           credentials: 'omit', cache: 'no-store', signal: request.signal })
         : await fetchUpstream(fetchImpl, upstreamUrl, request, upstreamHeaders, allowPrivate);
     } catch {
@@ -370,7 +371,7 @@ export function createProxyFetchHandler() {
     const contentRange = upstreamRes.headers.get('Content-Range');
     if (upstreamRes.status === 416 && !clientRange?.includes(',')) {
       // Upstream error documents can include private storage details. Keep only the verified length.
-      await upstreamRes.body?.cancel();
+      discardResponse(upstreamRes);
       if (windowBounds || hasMediaTransform(upstreamRes.headers) || !matchesMediaValidator(clientIfRange, upstreamRes.headers)
         || !confirmsEndOfMedia(upstreamHeaders.get('Range'), upstreamRes.headers))
         return new Response(null, { status: 502, headers: corsHeaders });
@@ -383,35 +384,35 @@ export function createProxyFetchHandler() {
     // Preserve the status for playback recovery, but never relay the document.
     if (upstreamRes.status !== 206 && (ticket.profileGrant || upstreamRes.status !== 200)
       || hasMediaTransform(upstreamRes.headers)) {
-      await upstreamRes.body?.cancel();
+      discardResponse(upstreamRes);
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }
     if (upstreamContentLength !== null && !/^\d+$/u.test(upstreamContentLength)
       || request.method !== 'HEAD' && !upstreamRes.body && upstreamContentLength !== '0') {
-      await upstreamRes.body?.cancel();
+      discardResponse(upstreamRes);
       return new Response(null, { status: 502, headers: corsHeaders });
     }
     if (upstreamRes.headers.has('Content-Encoding') && upstreamRes.headers.get('Content-Encoding')?.toLowerCase() !== 'identity') {
-      await upstreamRes.body?.cancel();
+      discardResponse(upstreamRes);
       return new Response('Upstream media must use identity encoding.', { status: 502, headers: corsHeaders });
     }
     let rangeLength;
     const multipart = clientRange?.includes(',') && !bounds &&
       /^multipart\/byteranges\s*;/iu.test(upstreamRes.headers.get('Content-Type') ?? '');
     if (upstreamRes.status === 206 && multipart && !matchesMediaValidator(clientIfRange, upstreamRes.headers)) {
-      await upstreamRes.body?.cancel();
+      discardResponse(upstreamRes);
       return new Response(null, { status: 502, headers: corsHeaders });
     }
     if ((upstreamRes.status === 206 && !multipart) || bounds && upstreamRes.ok) {
       rangeLength = mediaRangeLength(upstreamHeaders.get('Range'), clientIfRange, upstreamRes.headers,
         { exact: !!windowBounds, requireTotal: !!ticket.profileGrant || !!windowBounds });
       if (upstreamRes.status !== 206 || rangeLength === undefined || (request.method !== 'HEAD' && !upstreamRes.body)) {
-        await upstreamRes.body?.cancel();
+        discardResponse(upstreamRes);
         return new Response('Upstream did not serve the requested byte window.', { status: 502, headers: corsHeaders });
       }
     } else if (upstreamRes.ok && (contentRange || upstreamRes.status !== 206
       && /(?:^|,)\s*multipart\/byteranges(?:\s*[;,]|$)/iu.test(upstreamRes.headers.get('Content-Type') ?? ''))) {
-      await upstreamRes.body?.cancel();
+      discardResponse(upstreamRes);
       return new Response('Unexpected upstream byte range.', { status: 502, headers: corsHeaders });
     }
     const keepTracks =
@@ -428,11 +429,11 @@ export function createProxyFetchHandler() {
       else if (upstreamContentLength) outHeaders.set('Content-Length', upstreamContentLength);
       if (contentRange) outHeaders.set('Content-Range', contentRange);
       outHeaders.set('X-Stream-Stripped-Bytes', '0');
-      if (request.method === 'HEAD') await upstreamRes.body?.cancel();
+      if (request.method === 'HEAD') discardResponse(upstreamRes);
       let body = request.method === 'HEAD' ? null : upstreamRes.body;
       if (body && rangeLength !== undefined) body = exactMediaBody(body, rangeLength);
       else if (body && upstreamContentLength) body = exactMediaBody(body, BigInt(upstreamContentLength));
-      return new Response(body, {
+      return new Response(body && requestBody(body, request.signal), {
         status: upstreamRes.status,
         headers: outHeaders,
       });
@@ -458,7 +459,7 @@ export function createProxyFetchHandler() {
       outHeaders.set('Content-Type', 'video/x-matroska');
     }
     if (request.method === 'HEAD') {
-      await upstreamRes.body?.cancel();
+      discardResponse(upstreamRes);
       return new Response(null, { status: 200, headers: outHeaders });
     }
 
@@ -470,7 +471,7 @@ export function createProxyFetchHandler() {
     const input = !windowBounds && upstreamContentLength !== null
       ? exactMediaBody(raw, BigInt(upstreamContentLength)) : raw;
     const strippedBody = input.pipeThrough(stream);
-    return new Response(strippedBody, {
+    return new Response(requestBody(strippedBody, request.signal), {
       status: 200,
       headers: outHeaders,
     });

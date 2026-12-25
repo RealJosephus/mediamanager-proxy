@@ -2,6 +2,77 @@
 
 const byteRequest = /^bytes\s*=\s*(\d*)\s*-\s*(\d*)\s*$/iu;
 
+/** Transport cleanup must not delay a seek or replace the HTTP result.
+ * @param {Response} response */
+export function discardResponse(response) {
+  void response.body?.cancel().catch(() => undefined);
+}
+
+/** Some storage fetchers observe the signal only when establishing a connection.
+ * Also dispose of responses arriving after the downstream request has ended.
+ * @param {typeof fetch} fetchImpl @param {string | URL} url
+ * @param {RequestInit & { signal: AbortSignal }} init @returns {Promise<Response>} */
+export async function fetchForRequest(fetchImpl, url, init) {
+  const { signal } = init;
+  signal.throwIfAborted();
+  const pending = fetchImpl(url, init);
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    pending.then(response => {
+      signal.removeEventListener('abort', abort);
+      if (signal.aborted) discardResponse(response);
+      else resolve(response);
+    }, error => {
+      signal.removeEventListener('abort', abort);
+      reject(error);
+    });
+  });
+}
+
+/** Release even a paused response on request abort. Keep only the downstream
+ * reader's demand, without an extra prefetched media chunk.
+ * @param {ReadableStream<Uint8Array>} body @param {AbortSignal} signal */
+export function requestBody(body, signal) {
+  const reader = body.getReader();
+  let closed = false;
+  /** @type {() => void} */
+  let abort;
+  /** @param {boolean} cancel @param {unknown} [reason] */
+  function finish(cancel, reason) {
+    if (closed) return;
+    closed = true;
+    signal.removeEventListener('abort', abort);
+    if (cancel) void reader.cancel(reason).catch(() => undefined);
+    reader.releaseLock();
+  }
+  return new ReadableStream({
+    start(controller) {
+      abort = () => {
+        finish(true, signal.reason);
+        controller.error(signal.reason);
+      };
+      if (signal.aborted) abort();
+      else signal.addEventListener('abort', abort, { once: true });
+    },
+    async pull(controller) {
+      try {
+        const next = await reader.read();
+        if (closed) return;
+        if (next.done) {
+          finish(false);
+          controller.close();
+        } else controller.enqueue(next.value);
+      } catch (error) {
+        finish(false);
+        controller.error(error);
+      }
+    },
+    cancel(reason) { finish(true, reason); },
+  }, { highWaterMark: 0 });
+}
+
 const transformHeaders = ['X-Stream-Raw-Bytes', 'X-Stream-Retained-Bytes', 'X-Stream-Stripped-Tracks',
   'X-Stream-Keep-Tracks', 'X-Stream-Window-Range', 'X-Stream-Window-Layout',
   'X-Stream-Source-ETag', 'X-Stream-Source-Last-Modified'];

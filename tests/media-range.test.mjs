@@ -3,6 +3,100 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { buildSignedProxyUrl, createProxyFetchHandler, exactMediaBody, mediaRangeLength } from '../src/index.mjs';
+import { requestBody } from '../src/media-range.mjs';
+
+test('a paused request neither pulls ahead nor waits on a stuck storage cancellation', { timeout: 5000 }, async () => {
+  for (const waiting of [false, true]) {
+    const lifetime = new AbortController();
+    let pulls = 0, releases = 0;
+    const source = new ReadableStream({
+      pull(controller) {
+        if (++pulls === 1) controller.enqueue(Uint8Array.of(17));
+      },
+      cancel() { releases++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    const reader = requestBody(source, lifetime.signal).getReader();
+    assert.equal(pulls, 0);
+    assert.deepEqual((await reader.read()).value, Uint8Array.of(17));
+    await Promise.resolve();
+    assert.equal(pulls, 1);
+    const pending = waiting && reader.read();
+    lifetime.abort(new Error('seek'));
+    await assert.rejects(pending || reader.read(), /seek/);
+    assert.equal(source.locked, false);
+    assert.equal(releases, 1);
+  }
+});
+
+test('abandoned raw and filtered responses release the upstream reader even when fetch ignores abort', { timeout: 5000 }, async () => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  for (const layout of ['raw', 'compact', 'sparse', 'whole']) {
+    const lifetime = new AbortController();
+    const url = new URL(address);
+    const headers = new Headers();
+    if (layout === 'raw') headers.set('Range', 'bytes=0-63');
+    else if (layout !== 'whole') url.searchParams.set('window', '0-63');
+    if (layout === 'sparse') url.searchParams.set('layout', 'sparse');
+    let released = () => {};
+    const cancelled = new Promise(resolve => { released = () => resolve(undefined); });
+    let releases = 0;
+    const response = await handle(new Request(url, { signal: lifetime.signal, headers }), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async () => new Response(new ReadableStream({
+        cancel() { releases++; released(); },
+      }), layout === 'whole' ? { status: 200 } : { status: 206, headers: { 'Content-Range': 'bytes 0-63/64' } }),
+    });
+    assert.equal(response.status, layout === 'raw' ? 206 : 200);
+    const pending = response.arrayBuffer();
+    lifetime.abort(new Error('new selection'));
+    await assert.rejects(pending, /new selection/);
+    await cancelled;
+    assert.equal(releases, 1);
+  }
+});
+
+test('a late redirect cannot start another read after disconnect and slow cleanup cannot stall an HTTP error', { timeout: 5000 }, async () => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  let arrived = () => {}, finish = () => {}, release = () => {};
+  const started = new Promise(resolve => { arrived = () => resolve(undefined); });
+  const delayed = new Promise(resolve => { finish = () => resolve(undefined); });
+  const cancelled = new Promise(resolve => { release = () => resolve(undefined); });
+  const lifetime = new AbortController();
+  let requests = 0;
+  const pending = handle(new Request(address, { signal: lifetime.signal }), {
+    PROXY_SIGNING_SECRET: secret,
+    upstreamFetch: async () => {
+      requests++;
+      arrived();
+      await delayed;
+      return new Response(new ReadableStream({ cancel() { release(); } }), { status: 302, headers: { Location: '/other' } });
+    },
+  });
+  await started;
+  lifetime.abort();
+  assert.equal((await pending).status, 502);
+  finish();
+  await cancelled;
+  assert.equal(requests, 1);
+  for (const stuck of [true, false]) {
+    let count = 0;
+    const result = await handle(new Request(address), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async () => new Response(new ReadableStream({
+        cancel() { count++; return stuck ? new Promise(() => {}) : Promise.reject(Error('storage close failed')); },
+      }), { status: 403 }),
+    });
+    assert.equal(result.status, 403);
+    assert.equal(await result.text(), '');
+    assert.equal(count, 1);
+  }
+});
 
 test('single range checks retain exact offsets above 2^53 and handle suffixes and EOF clipping', () => {
   const headers = new Headers({ 'Content-Range': 'bytes 9007199254740993-9007199254740995/9007199254740996' });
