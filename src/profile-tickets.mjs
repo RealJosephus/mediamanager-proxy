@@ -12,6 +12,13 @@ const playerAgents = {
 };
 /** @typedef {import('./proxy-handler.mjs').ProxyEnv} Env */
 /** @typedef {{ source: string, userId: string, revision: string, kind?: 'jellyfin' | 'emby' }} Profile */
+/** @typedef {{Type?: string, Index?: number, IsEncrypted?: boolean, IsExternal?: boolean}} MediaStream */
+/**
+ * @typedef {{
+ *   Id?: string, SupportsDirectPlay?: boolean, RequiresOpening?: boolean, IsInfiniteStream?: boolean,
+ *   IsEncrypted?: boolean, DrmInfos?: unknown[], Container?: string, MediaStreams?: MediaStream[]
+ * }} MediaSource
+ */
 
 /** HTTPS in production; HTTP loopback also supports a local installation. @param {unknown} value */
 function baseUrl(value) {
@@ -174,12 +181,12 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
     const permission = await fetchForRequest(fetchImpl, info, { ...options, method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [selected.directPlayProfile] } }) });
     if (!permission.ok) { discardResponse(permission); return reject(permission.status === 401 ? 401 : 403); }
+    /** @type {{ErrorCode?: string, MediaSources?: MediaSource[]}} */
     const result = await readJson(permission, options.signal, 8 * 1024 * 1024);
     if (!Array.isArray(result?.MediaSources)) return reject(403);
     const matches = result.MediaSources.filter(row => row?.Id === selected.mediaSourceId);
     if (matches.length !== 1) return reject(403);
     const [source] = matches;
-    /** @type {{Type?: string, Index?: number, IsEncrypted?: boolean, IsExternal?: boolean}[]} */
     const streams = Array.isArray(source?.MediaStreams) ? source.MediaStreams : [];
     if (streams.some(s => !s || typeof s.Type !== 'string')) return reject(403);
     const audio = streams.filter(s => s.Type === 'Audio' && !s.IsExternal);
@@ -187,7 +194,7 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
     const audioStreamIndices = audio.map(s => Number(s.Index)).sort((a, b) => a - b);
     const embedded = new Set(audioStreamIndices);
     if (result.ErrorCode || source?.SupportsDirectPlay !== true || source.RequiresOpening || source.IsInfiniteStream
-      || source.IsEncrypted || source.DrmInfos?.length || !/^(?:mkv|matroska)$/i.test(source.Container)
+      || source.IsEncrypted || source.DrmInfos?.length || !/^(?:mkv|matroska)$/i.test(source.Container ?? '')
       || streams.some(s => s.IsEncrypted) || !streams.some(s => s.Type === 'Video' && !s.IsExternal)
       || streams.some(s => (s.IsExternal || s.Type !== 'Audio') && s.Index !== undefined && embedded.has(s.Index))
       || audioStreamIndices.length !== selected.audioStreamIndices.length
