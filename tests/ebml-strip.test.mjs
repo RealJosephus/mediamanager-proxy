@@ -289,6 +289,32 @@ test('both layouts reject malformed frame sizes even in unselected block groups'
   }
 });
 
-test('rejects empty keepTracks configuration', () => {
+test('all stripper entry points validate the full track selection before reading frames', () => {
   assert.throws(() => new MatroskaClusterStripper([]), /keepTracks/);
+  const bytes = makeCluster(0, [makeSimpleBlock(1, 0, 12, 1)]);
+  for (const keepTracks of [[1, 0], [1, NaN], [1, 1.5], [1, 0x100000000], Array(256).fill(1)]) {
+    assert.throws(() => new MatroskaClusterStripper(keepTracks), /track/);
+    assert.throws(() => createMatroskaStripStream({ keepTracks }), /track/);
+    assert.throws(() => stripMatroskaClusterBuffer(bytes, keepTracks), /track/);
+  }
+  assert.throws(() => Reflect.construct(MatroskaClusterStripper, [[1, '2']]), /track/);
+  let visited = 0;
+  function* tooMany() { while (visited < 1000) yield ++visited; }
+  assert.throws(() => new MatroskaClusterStripper(tooMany()), /track/);
+  assert.equal(visited, 256);
+  const valid = stripMatroskaClusterBuffer(bytes, new Set([1, 0xffffffff]));
+  assert.deepEqual(stripMatroskaClusterBuffer(bytes, new Uint32Array(255).fill(1)), valid);
+});
+
+test('out-of-range track VINTs cannot silently drop a SimpleBlock or BlockGroup', async () => {
+  for (const track of [[0x80], [9, 0, 0, 0, 0], [1, 0, 0, 1, 0, 0, 0, 1]]) {
+    const data = Uint8Array.of(...track, 0, 0, 0, 0x61);
+    for (const block of [makeElement([0xa3], data), makeElement([0xa0], makeElement([0xa1], data))]) {
+      const bytes = makeCluster(0, [block, makeSimpleBlock(1, 1, 12, 1)]);
+      assert.throws(() => stripMatroskaClusterBuffer(bytes, [1]), /Cluster block header/);
+      for (const step of [1, bytes.length]) for (const sparse of [false, true]) {
+        await assert.rejects(windowResponse(bytes, step, sparse), /Cluster block header/);
+      }
+    }
+  }
 });

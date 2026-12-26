@@ -6,6 +6,7 @@ import {
   ID_CRC32, ID_VOID, CLUSTER_CHILDREN, segmentHeader, clusterHeader, TOP_LEVEL_4BYTE_IDS,
   BlockLace, readElementHeader, Prefix, concatUint8Arrays, SegmentBounds, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
+import { checkedTrackSet } from './track-selection.mjs';
 export { concatUint8Arrays };
 export { vintWidth } from './matroska-elements.mjs';
 
@@ -65,8 +66,7 @@ export class MatroskaClusterStripper {
     if (preserveOffsets && windowLength === undefined) throw Error('Sparse output requires a Cluster window.');
     this.#windowLength = windowLength;
     this.#sparse = preserveOffsets;
-    this.#keepTracks = new Set(Array.from(keepTracks, Number).filter(n => Number.isSafeInteger(n) && n > 0));
-    if (!this.#keepTracks.size) throw Error('keepTracks must include at least one positive integer Matroska track number.');
+    this.#keepTracks = checkedTrackSet(keepTracks);
   }
 
   finish() {

@@ -1,5 +1,7 @@
 // @ts-check
 
+import { trackNumber } from './track-selection.mjs';
+
 export const ID_SEGMENT = 0x18538067;
 export const ID_CLUSTER = 0x1f43b675;
 const ID_EBML = 0x1a45dfa3;
@@ -138,7 +140,9 @@ export function readElementHeader(bytes, at, position, inGroup, inCluster) {
     if (!number) return;
     track = number.value;
     length += number.width + 3;
-    if (!Number.isSafeInteger(track) || !track || position + length >= end) throw Error('Invalid Cluster block header.');
+    // A wider value cannot be selected by the decoder or the window API.
+    // Reject it before classifying a block as disposable.
+    if (!trackNumber(track) || position + length >= end) throw Error('Invalid Cluster block header.');
     if (available < length) return;
   }
   return { id: id.id, end, length, track };

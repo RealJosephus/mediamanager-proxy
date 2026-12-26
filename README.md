@@ -70,6 +70,8 @@ Use the strong ETag from the first range as the If-Range validator. On origins w
 
 Use the file's actual Matroska TrackNumber values in ticket defaults, the keepTracks query parameter or X-Stream-Strip-Tracks. Each selection accepts up to 255 positive unsigned 32-bit numbers. Sparse numbering, including values above 255, keeps its original order. Source stream indices and display order are independent of these numbers.
 
+The streaming and buffer APIs apply the same limits to each input iterable before deduplication. A block outside the supported number range fails the strip operation even when it would be removed. Discard partial output and use the original bytes for that range.
+
 An upstream server must send the original file bytes. A raw relay can report `X-Stream-Stripped-Bytes: 0`. The proxy rejects responses that carry track selection, window coordinates or other evidence of prior filtering. Full-file filtering checks both the HTTP byte count and each finite Segment boundary when declared. A chunked transfer ending between Clusters can still be incomplete. The sequential output omits stale Segment checksums, SeekHeads and Cues. Read the original index via raw ranges for seeking.
 
 Every closed `window` covers one complete Cluster with a timestamp and an explicit track selection. Both layouts check element sizes and BlockGroup boundaries as bytes arrive, including the children of removed groups. A second Cluster, partial child, duplicate Block or more than 64 KiB of metadata before a group's Block fails the stream. Discard incomplete responses and read the original range.
