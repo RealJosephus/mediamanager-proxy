@@ -10,7 +10,7 @@ import test from 'node:test';
 import { promisify } from 'node:util';
 import { Miniflare } from 'miniflare';
 import { buildSignedProxyUrl, concatUint8Arrays } from '../src/index.mjs';
-import { workerModules } from './worker-modules.mjs';
+import { workerManifestModules } from './worker-modules.mjs';
 import { createNodeProxyServer } from '../src/node-server.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -164,11 +164,9 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         `Expected >50% bandwidth savings from stripping 6ch PCM track, got ${(savedRatio * 100).toFixed(1)}%`,
       );
 
-      const modules = (await workerModules()).map(({ name, contents }) =>
-        [name, { type: /** @type {const} */ ('esm'), contents }]);
       edge = new Miniflare({ cf: false, workers: [{ config: {
         name: 'mediamanager-proxy', compatibilityDate: '2026-10-01',
-        manifest: { mainModule: 'worker.mjs', modules: Object.fromEntries(modules) },
+        manifest: { mainModule: 'worker.mjs', modules: await workerManifestModules() },
         env: { PROXY_SIGNING_SECRET: { type: 'text', value: secret }, ALLOW_PRIVATE_UPSTREAM: { type: 'text', value: 'true' },
           ALLOWED_ORIGINS: { type: 'text', value: playerOrigin }, CLIENT_PROXY_PUBLIC_URL: { type: 'text', value: proxyBaseUrl },
           CLIENT_PROXY_PROFILES: { type: 'text', value: JSON.stringify([{ source, userId: 'viewer', revision: 'approval' }]) } },

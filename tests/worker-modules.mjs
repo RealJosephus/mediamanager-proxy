@@ -10,3 +10,9 @@ export async function workerModules() {
     name, contents: await readFile(new URL(name, root), 'utf8'),
   })));
 }
+
+// Keep release benchmarks and the Worker entry on the same module graph.
+export async function workerManifestModules(prefix = '') {
+  return Object.fromEntries((await workerModules()).map(({ name, contents }) =>
+    [prefix + name, { type: /** @type {const} */ ('esm'), contents }]));
+}

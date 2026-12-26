@@ -9,6 +9,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { basename } from 'node:path';
 import { Miniflare } from 'miniflare';
 import { bluRayWindow, runWindow } from './cluster-window.mjs';
+import { workerManifestModules } from './worker-modules.mjs';
 
 const ticksPerSecond = Number(execFileSync('getconf', ['CLK_TCK'], { encoding: 'utf8' }));
 assert.ok(Number.isInteger(ticksPerSecond) && ticksPerSecond > 0);
@@ -51,8 +52,7 @@ const edge = new Miniflare({ cf: false, workers: [{ config: {
   manifest: { mainModule: 'tests/benchmark.mjs', modules: {
     'tests/benchmark.mjs': { type: 'esm', contents: worker },
     'tests/cluster-window.mjs': { type: 'esm', contents: await readFile(new URL('./cluster-window.mjs', import.meta.url), 'utf8') },
-    'src/ebml-strip.mjs': { type: 'esm', contents: await readFile(new URL('../src/ebml-strip.mjs', import.meta.url), 'utf8') },
-    'src/matroska-elements.mjs': { type: 'esm', contents: await readFile(new URL('../src/matroska-elements.mjs', import.meta.url), 'utf8') },
+    ...await workerManifestModules('src/'),
   } },
 } }] });
 
