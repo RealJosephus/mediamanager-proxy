@@ -93,10 +93,10 @@ async function readJson(message, signal, limit) {
   }
 }
 
-/** @param {Request} request */
-async function readSelection(request) {
+/** @param {Request} request @param {AbortSignal} signal */
+async function readSelection(request, signal) {
   if (!request.headers.get('Content-Type')?.match(/^application\/json(?:;|$)/i)) throw Error();
-  const data = await readJson(request, request.signal, 8192);
+  const data = await readJson(request, signal, 8192);
   for (const id of [data.userId, data.itemId, data.mediaSourceId, data.playSessionId, data.deviceId]) {
     if (typeof id !== 'string' || !identifier.test(id)) throw Error();
   }
@@ -114,8 +114,9 @@ async function readSelection(request) {
     directPlayProfile: { Type: 'Video', Container, VideoCodec, AudioCodec } };
 }
 
-/** @param {Request} request @param {Env} env @param {Headers} headers @param {(url: URL) => boolean} allowedSource */
-export async function issueProfileTicket(request, env, headers, allowedSource) {
+/** @param {Request} request @param {Env} env @param {Headers} headers @param {(url: URL) => boolean} allowedSource
+ * @param {AbortSignal} signal */
+export async function issueProfileTicket(request, env, headers, allowedSource, signal) {
   const reject = (/** @type {number} */ status) => new Response(null, { status, headers });
   const origin = request.headers.get('Origin');
   headers.set('Cache-Control', 'private, no-store');
@@ -125,7 +126,7 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
   let config;
   try { config = configuration(env); } catch { return reject(503); }
   let selected;
-  try { selected = await readSelection(request); } catch { return reject(400); }
+  try { selected = await readSelection(request, signal); } catch { return reject(signal.aborted ? 408 : 400); }
   const url = new URL(request.url);
   // Match a configured virtual host and mount. Never select an upstream URL from a body or forwarded header.
   const profile = config.profiles.find(row => {
@@ -144,8 +145,7 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
     Authorization: `MediaBrowser Client="MediaManager Proxy", DeviceId="${selected.deviceId}", Token="${token}"`,
     'X-Emby-Token': token,
   };
-  const options = { headers: auth, redirect: /** @type {const} */ ('manual'), credentials: /** @type {const} */ ('omit'),
-    signal: AbortSignal.any([request.signal, AbortSignal.timeout(10000)]) };
+  const options = { headers: auth, redirect: /** @type {const} */ ('manual'), credentials: /** @type {const} */ ('omit'), signal };
   try {
     let userPath = 'Users/Me';
     if (profile.kind === 'emby') {

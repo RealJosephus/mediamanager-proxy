@@ -88,6 +88,27 @@ test('authenticated health checks verify delivery credentials without contacting
   assert.equal(await denied.text(), '');
 });
 
+test('the issuer releases a stalled selection before contacting the account', { timeout: 5000 }, async t => {
+  const source = 'https://library.example/subpath/', origin = 'https://player.example';
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let cancelled = 0, reads = 0;
+  const init = {
+    method: 'POST', duplex: 'half',
+    headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'user-session' },
+    body: new ReadableStream({ cancel() { cancelled++; } }),
+  };
+  const result = worker.fetch(new Request(source + 'mediamanager-proxy/tickets', init), {
+    PROXY_SIGNING_SECRET: SIGN_SECRET, ALLOWED_ORIGINS: origin, CLIENT_PROXY_PUBLIC_URL: 'https://edge.example/proxy/',
+    CLIENT_PROXY_PROFILES: JSON.stringify([{ source, userId: 'viewer', revision: 'approval' }]),
+    async upstreamFetch() { reads++; return new Response(null, { status: 403 }); },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  t.mock.timers.tick(10000);
+  assert.equal((await result).status, 408);
+  assert.equal(cancelled, 1);
+  assert.equal(reads, 0);
+});
+
 test('issuer disconnects and revoked approvals stop account and playback reads even with a non-cooperative transport', {
   timeout: 5000,
 }, async () => {

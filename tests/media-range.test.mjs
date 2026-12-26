@@ -5,6 +5,88 @@ import test from 'node:test';
 import { buildSignedProxyUrl, confirmsEndOfMedia, createProxyFetchHandler, exactMediaBody, mediaRangeLength } from '../src/index.mjs';
 import { requestBody } from '../src/media-range.mjs';
 
+test('only an outstanding media pull has a deadline and empty chunks cannot renew it', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let releases = 0, pulls = 0;
+  const source = new ReadableStream({
+    pull(controller) {
+      if (++pulls === 1) controller.enqueue(Uint8Array.of(17));
+      else if (pulls === 2) controller.enqueue(new Uint8Array());
+    },
+    cancel() { releases++; return new Promise(() => {}); },
+  }, { highWaterMark: 0 });
+  const reader = requestBody(source, t.signal, 15000).getReader();
+  t.mock.timers.tick(60000);
+  assert.equal(pulls, 0);
+  assert.deepEqual((await reader.read()).value, Uint8Array.of(17));
+  t.mock.timers.tick(60000);
+  assert.equal(releases, 0);
+  const pending = reader.read();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(pulls, 3);
+  t.mock.timers.tick(14999);
+  assert.equal(releases, 0);
+  t.mock.timers.tick(1);
+  await assert.rejects(pending, { name: 'TimeoutError' });
+  assert.equal(source.locked, false);
+  assert.equal(releases, 1);
+});
+
+test('a stream opening deadline spans redirects and discards a late storage response', { timeout: 5000 }, async t => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let reads = 0, cancelled = 0;
+  let ready = () => {}, release = () => {};
+  const started = new Promise(resolve => { ready = () => resolve(undefined); });
+  const delayed = new Promise(resolve => { release = () => resolve(undefined); });
+  const pending = createProxyFetchHandler()(new Request(address), {
+    PROXY_SIGNING_SECRET: secret,
+    upstreamFetch: async (target, options) => {
+      if (++reads === 1) {
+        t.mock.timers.tick(8000);
+        return new Response(null, { status: 302, headers: { Location: '/second' } });
+      }
+      assert.equal(String(target), 'https://media.example/second');
+      ready();
+      await delayed;
+      assert.equal(options?.signal?.aborted, true);
+      return new Response(new ReadableStream({ cancel() { cancelled++; } }), { status: 302, headers: { Location: '/third' } });
+    },
+  });
+  await started;
+  t.mock.timers.tick(2000);
+  assert.equal((await pending).status, 504);
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(cancelled, 1);
+  assert.equal(reads, 2);
+});
+
+test('slow media stops only when the consumer is waiting, for raw and filtered responses', { timeout: 5000 }, async t => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const raw of [false, true]) {
+    let releases = 0;
+    const response = await createProxyFetchHandler()(new Request(address + (raw ? '&strip=0' : '')), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async () => new Response(new ReadableStream({ cancel() { releases++; } })),
+    });
+    assert.equal(response.status, 200);
+    t.mock.timers.tick(120000);
+    assert.equal(releases, 0);
+    const read = response.arrayBuffer();
+    await new Promise(resolve => setImmediate(resolve));
+    t.mock.timers.tick(15000);
+    await assert.rejects(read, { name: 'TimeoutError' });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(releases, 1);
+  }
+});
+
 test('a paused request neither pulls ahead nor waits on a stuck storage cancellation', { timeout: 5000 }, async () => {
   for (const waiting of [false, true]) {
     const lifetime = new AbortController();

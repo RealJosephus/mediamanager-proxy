@@ -50,7 +50,7 @@ Tickets last five minutes. During playback the player can renew the current stre
 
 The issuer accepts up to 8 KiB of selection data. Include the selected `audioStreamIndex` and every embedded audio stream index in ascending order in `audioStreamIndices`. The issuer checks a unique edition and returns the verified list with each ticket. A changed or ambiguous list invalidates the mapping from stream indices to Matroska track numbers. External audio files do not contribute to the ordering.
 
-Session, account and playback checks share a ten-second deadline, with an 8 MiB limit on each decoded JSON response. A player disconnect releases outstanding reads. A change to the approved profile, player origin or stream address during those checks prevents issuance. If authorization fails, the player retains its direct media path.
+Reading the selection and checking the session, account and playback permission share a ten-second deadline, with an 8 MiB limit on each decoded JSON response. A player disconnect releases outstanding reads. A change to the approved profile, player origin or stream address during those checks prevents issuance. If authorization fails, the player retains its direct media path.
 
 ## Updating the container runtime
 
@@ -65,6 +65,8 @@ node tools/node-source.mjs check
 Commit the Dockerfile, lock and license together. CI compares the license byte for byte with the upstream release. Packaging checks the actual runtime version inside the image using the local files, so building the image requires no license download.
 
 ## Playback capability
+
+The proxy allows ten seconds for media response headers across all redirects. A timeout before headers returns HTTP 504. After headers, each pending read has fifteen seconds to produce data or reach the end of the stream. A stalled read cancels the origin and fails the stream so the player can resume from the last delivered offset. Pauses between reads have no time limit.
 
 Web and PWA decoder playback can strip unselected **embedded audio** from finite, indexed, multi-audio Matroska DirectPlay streams. Video, subtitle and other tracks remain available. Track changes acquire a fresh selection at the current playback position. Ordinary metadata reads use raw byte ranges. Only complete supported Clusters are compacted. The decoder reconstructs source byte offsets locally for seeking.
 

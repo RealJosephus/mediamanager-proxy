@@ -33,16 +33,20 @@ export async function fetchForRequest(fetchImpl, url, init) {
 
 /** Release even a paused response on request abort. Keep only the downstream
  * reader's demand, without an extra prefetched media chunk.
- * @param {ReadableStream<Uint8Array>} body @param {AbortSignal} signal */
-export function requestBody(body, signal) {
+ * @param {ReadableStream<Uint8Array>} body @param {AbortSignal} signal
+ * @param {number} [readTimeout] Time allowed for a pending pull to receive data. */
+export function requestBody(body, signal, readTimeout = 0) {
   const reader = body.getReader();
   let closed = false;
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let deadline;
   /** @type {() => void} */
   let abort;
   /** @param {boolean} cancel @param {unknown} [reason] */
   function finish(cancel, reason) {
     if (closed) return;
     closed = true;
+    clearTimeout(deadline);
     signal.removeEventListener('abort', abort);
     if (cancel) void reader.cancel(reason).catch(() => undefined);
     reader.releaseLock();
@@ -57,17 +61,31 @@ export function requestBody(body, signal) {
       else signal.addEventListener('abort', abort, { once: true });
     },
     async pull(controller) {
+      // Start on demand. A paused decoder or slow socket may hold the
+      // previous chunk for longer than the entire upstream read budget.
+      if (readTimeout) deadline = setTimeout(() => {
+        const error = new DOMException('Upstream media read stalled', 'TimeoutError');
+        finish(true, error);
+        controller.error(error);
+      }, readTimeout);
       try {
-        const next = await reader.read();
-        if (closed) return;
-        if (next.done) {
-          finish(false);
-          controller.close();
-        } else controller.enqueue(next.value);
+        for (;;) {
+          const next = await reader.read();
+          if (closed) return;
+          if (next.done) {
+            finish(false);
+            controller.close();
+            return;
+          }
+          if (!next.value.byteLength) continue;
+          controller.enqueue(next.value);
+          return;
+        }
       } catch (error) {
+        if (closed) return;
         finish(false);
         controller.error(error);
-      }
+      } finally { clearTimeout(deadline); }
     },
     cancel(reason) { finish(true, reason); },
   }, { highWaterMark: 0 });

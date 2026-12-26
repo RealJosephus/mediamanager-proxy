@@ -165,7 +165,7 @@ function allowedUpstream(url, allowPrivate) {
 
 /**
  * Validate each redirect before fetching it and restrict sealed headers to their original origin.
- * @param {typeof fetch} fetchImpl @param {URL} initial @param {Request} request
+ * @param {typeof fetch} fetchImpl @param {URL} initial @param {Pick<Request, 'method' | 'signal'>} request
  * @param {Headers} headers @param {boolean} allowPrivate
  */
 async function fetchUpstream(fetchImpl, initial, request, headers, allowPrivate) {
@@ -211,8 +211,13 @@ export function createProxyFetchHandler() {
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsPreflight });
       if (request.method !== 'POST') return new Response(null, { status: 405, headers: corsPreflight });
       if (!env.PROXY_SIGNING_SECRET || env.PROXY_SIGNING_SECRET.length < 16) return new Response(null, { status: 503, headers: corsPreflight });
-      return issueProfileTicket(request, env, corsPreflight, source =>
-        allowedUpstream(source, env.ALLOW_PRIVATE_UPSTREAM === true || env.ALLOW_PRIVATE_UPSTREAM === 'true'));
+      const deadline = new AbortController();
+      const timer = setTimeout(() => deadline.abort(), 10000);
+      try {
+        const signal = AbortSignal.any([request.signal, deadline.signal]);
+        return await issueProfileTicket(request, env, corsPreflight, source =>
+          allowedUpstream(source, env.ALLOW_PRIVATE_UPSTREAM === true || env.ALLOW_PRIVATE_UPSTREAM === 'true'), signal);
+      } finally { clearTimeout(timer); }
     }
 
     if (request.method === 'OPTIONS') {
@@ -349,15 +354,20 @@ export function createProxyFetchHandler() {
     if (clientIfRange && (windowBounds || clientRange)) upstreamHeaders.set('If-Range', clientIfRange);
 
     const fetchImpl = env.upstreamFetch ?? fetch;
+    // Redirects share a single opening budget. Keep the downstream signal
+    // attached after headers, but never apply that deadline to playback.
+    const opening = new AbortController();
+    const signal = AbortSignal.any([request.signal, opening.signal]);
+    const timer = setTimeout(() => opening.abort(), 10000);
     let upstreamRes;
     try {
       upstreamRes = ticket.profileGrant
         ? await fetchForRequest(fetchImpl, upstreamUrl, { method: request.method, headers: upstreamHeaders, redirect: 'manual',
-          credentials: 'omit', cache: 'no-store', signal: request.signal })
-        : await fetchUpstream(fetchImpl, upstreamUrl, request, upstreamHeaders, allowPrivate);
+          credentials: 'omit', cache: 'no-store', signal })
+        : await fetchUpstream(fetchImpl, upstreamUrl, { method: request.method, signal }, upstreamHeaders, allowPrivate);
     } catch {
-      return new Response('Upstream media origin unreachable.', { status: 502, headers: corsHeaders });
-    }
+      return new Response('Upstream media origin unreachable.', { status: opening.signal.aborted ? 504 : 502, headers: corsHeaders });
+    } finally { clearTimeout(timer); }
 
     const outHeaders = new Headers(corsHeaders);
     for (const passHeader of ['Content-Type', 'Accept-Ranges', 'ETag', 'Last-Modified']) {
@@ -437,7 +447,7 @@ export function createProxyFetchHandler() {
       let body = request.method === 'HEAD' ? null : upstreamRes.body;
       if (body && rangeLength !== undefined) body = exactMediaBody(body, rangeLength);
       else if (body && upstreamContentLength) body = exactMediaBody(body, BigInt(upstreamContentLength));
-      return new Response(body && requestBody(body, request.signal), {
+      return new Response(body && requestBody(body, request.signal, 15000), {
         status: upstreamRes.status,
         headers: outHeaders,
       });
@@ -475,7 +485,7 @@ export function createProxyFetchHandler() {
     const input = !windowBounds && upstreamContentLength !== null
       ? exactMediaBody(raw, BigInt(upstreamContentLength)) : raw;
     const strippedBody = input.pipeThrough(stream);
-    return new Response(requestBody(strippedBody, request.signal), {
+    return new Response(requestBody(strippedBody, request.signal, 15000), {
       status: 200,
       headers: outHeaders,
     });
