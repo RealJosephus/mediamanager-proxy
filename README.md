@@ -48,7 +48,9 @@ Apply the media API's ingress restrictions to the issuer location. The issuer ac
 
 Tickets last five minutes. During playback the player can renew the current stream through its owning slot. To revoke an operator approval, remove its row on **every serving instance** and reload the configuration. Use a new revision if the same profile is later approved again. Removing or rotating the row rejects already issued tickets on their next read. Revoking the source login also revokes access at the media API. An in-flight bounded read can finish.
 
-The issuer accepts up to 8 KiB of selection data. Session, account and playback checks share a ten-second deadline, with an 8 MiB limit on each decoded JSON response. A player disconnect releases outstanding reads. A change to the approved profile, player origin or stream address during those checks prevents issuance. If authorization fails, the player retains its direct media path.
+The issuer accepts up to 8 KiB of selection data. Include the selected `audioStreamIndex` and every embedded audio stream index in ascending order in `audioStreamIndices`. The issuer checks a unique edition and returns the verified list with each ticket. A changed or ambiguous list invalidates the mapping from stream indices to Matroska track numbers. External audio files do not contribute to the ordering.
+
+Session, account and playback checks share a ten-second deadline, with an 8 MiB limit on each decoded JSON response. A player disconnect releases outstanding reads. A change to the approved profile, player origin or stream address during those checks prevents issuance. If authorization fails, the player retains its direct media path.
 
 ## Updating the container runtime
 

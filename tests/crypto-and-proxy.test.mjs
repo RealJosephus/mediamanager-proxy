@@ -95,7 +95,7 @@ test('issuer disconnects and revoked approvals stop account and playback reads e
   const profile = { source, userId: 'viewer', revision: 'approval' };
   const issuer = source + 'mediamanager-proxy/tickets';
   const selection = { userId: 'viewer', itemId: 'film', mediaSourceId: 'edition', playSessionId: 'session', deviceId: 'player',
-    audioStreamIndex: 1, directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } };
+    audioStreamIndex: 1, audioStreamIndices: [1, 2], directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } };
   const user = { Id: 'viewer', Policy: { EnableMediaPlayback: true } };
   for (const phase of ['session', 'identity', 'permission', 'late', 'revoked', 'denied', 'oversized']) {
     let queries = 0, cancelled = 0;
@@ -149,10 +149,11 @@ test('profile issuer checks current source permissions and binds finite reads to
   const profile = { source, userId: 'viewer', revision: 'approval-1' };
   const issuer = source + 'mediamanager-proxy/tickets';
   const selection = { userId: 'viewer', itemId: '17', mediaSourceId: 'edition_9', playSessionId: 'playing', deviceId: 'device',
-    audioStreamIndex: 1, directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } };
+    audioStreamIndex: 1, audioStreamIndices: [1, 2], directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } };
   const headers = { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'user-session' };
   let now = 1000, mediaReads = 0, calls = 0, direct = true, canPlay = true, userId = profile.userId, mediaStatus = 206;
   let externalAudio = false, planLimited = false;
+  let duplicateEdition = false, videoIndex = 0, alternate = 2;
   let playerAgent = 'Jellyfin for Android/2.7.3 (Linux;Android 13) AndroidXMedia3/1.8.0';
   const identityDevices = new Map();
   /** @type {import('../src/proxy-handler.mjs').ProxyEnv} */
@@ -188,8 +189,10 @@ test('profile issuer checks current source permissions and binds finite reads to
         assert.equal(url.searchParams.get('EnableTranscoding'), 'false');
         assert.equal(url.searchParams.get('MediaSourceId'), selection.mediaSourceId);
         assert.deepEqual((await req.json()).DeviceProfile.DirectPlayProfiles, [{ Type: 'Video', ...selection.directPlayProfile }]);
-        return Response.json({ MediaSources: [{ Id: selection.mediaSourceId, SupportsDirectPlay: direct, Container: 'mkv',
-          MediaStreams: [{ Type: 'Video', Index: 0 }, { Type: 'Audio', Index: 1 }, { Type: 'Audio', Index: 2, IsExternal: externalAudio }] }] });
+        const edition = { Id: selection.mediaSourceId, SupportsDirectPlay: direct, Container: 'mkv',
+          MediaStreams: [{ Type: 'Video', Index: videoIndex }, { Type: 'Audio', Index: alternate, IsExternal: externalAudio },
+            { Type: 'Audio', Index: 1 }, { Type: 'Audio', Index: 90, IsExternal: true }] };
+        return Response.json({ MediaSources: duplicateEdition ? [edition, edition] : [edition] });
       }
       assert.equal(url.pathname, '/emby/Videos/17/stream');
       assert.deepEqual(Object.fromEntries(url.searchParams), { Static: 'true', MediaSourceId: 'edition_9', DeviceId: 'device', PlaySessionId: 'playing' });
@@ -209,6 +212,9 @@ test('profile issuer checks current source permissions and binds finite reads to
   assert.equal((await mint(selection, { ...headers, Origin: 'https://other.example' })).status, 403);
   assert.equal((await mint(selection, { ...headers, 'X-Emby-Token': '' })).status, 401);
   assert.equal((await mint({ ...selection, itemId: '../Users' })).status, 400);
+  for (const audioStreamIndices of [[], [1], [1, 1], [2, 1], [-1, 1], [1, 1.5], [2, 3]]) {
+    assert.equal((await mint({ ...selection, audioStreamIndices })).status, 400);
+  }
   assert.equal((await mint({ ...selection, userId: 'another' })).status, 403);
   assert.equal((await mint(selection, headers, 'https://other.example/emby/mediamanager-proxy/tickets')).status, 403);
   env.ALLOWED_ORIGINS = '*';
@@ -226,6 +232,21 @@ test('profile issuer checks current source permissions and binds finite reads to
   externalAudio = true;
   assert.equal((await mint()).status, 403);
   externalAudio = false;
+  duplicateEdition = true;
+  assert.equal((await mint()).status, 403);
+  duplicateEdition = false;
+  videoIndex = 1;
+  assert.equal((await mint()).status, 403);
+  videoIndex = 0;
+  for (const index of [1, 1.25, 3]) {
+    alternate = index;
+    assert.equal((await mint()).status, 403);
+  }
+  alternate = 7;
+  const sparse = await mint({ ...selection, audioStreamIndices: [1, 7] });
+  assert.equal(sparse.status, 200);
+  assert.deepEqual((await sparse.json()).audioStreamIndices, [1, 7]);
+  alternate = 2;
   planLimited = true;
   assert.equal((await mint()).status, 403);
   assert.equal(mediaReads, 0);
@@ -233,7 +254,8 @@ test('profile issuer checks current source permissions and binds finite reads to
   const issued = await mint();
   assert.equal(issued.status, 200);
   assert.equal(issued.headers.get('Cache-Control'), 'private, no-store');
-  const { endpoint, expiresAtMs } = await issued.json();
+  const { endpoint, expiresAtMs, audioStreamIndices } = await issued.json();
+  assert.deepEqual(audioStreamIndices, [1, 2]);
   assert.equal(expiresAtMs, 1300000);
   const token = new URL(endpoint).searchParams.get('ticket');
   assert.ok(token);

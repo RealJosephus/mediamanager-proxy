@@ -96,8 +96,14 @@ async function readSelection(request) {
   const { Container, VideoCodec, AudioCodec } = data.directPlayProfile;
   if (![Container, VideoCodec, AudioCodec].every(s => typeof s === 'string' && /^[\w,.-]{1,512}$/u.test(s))
     || !Number.isSafeInteger(data.audioStreamIndex) || data.audioStreamIndex < 0) throw Error();
+  // The decoder maps a source index to a Matroska track by its ordinal
+  // among embedded audio streams. A single matching index is insufficient.
+  const indices = data.audioStreamIndices;
+  if (!Array.isArray(indices) || indices.length < 2 || !indices.includes(data.audioStreamIndex)
+    || indices.some((value, i) => !Number.isSafeInteger(value) || value < 0 || (i > 0 && value <= indices[i - 1]))) throw Error();
   return { userId: String(data.userId), itemId: String(data.itemId), mediaSourceId: String(data.mediaSourceId),
     playSessionId: String(data.playSessionId), deviceId: String(data.deviceId), audioStreamIndex: Number(data.audioStreamIndex),
+    audioStreamIndices: indices.map(Number),
     directPlayProfile: { Type: 'Video', Container, VideoCodec, AudioCodec } };
 }
 
@@ -169,14 +175,23 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
       body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [selected.directPlayProfile] } }) });
     if (!permission.ok) { discardResponse(permission); return reject(permission.status === 401 ? 401 : 403); }
     const result = await readJson(permission, options.signal, 8 * 1024 * 1024);
-    const source = result.MediaSources?.find((/** @type {{ Id?: string }} */ row) => row.Id === selected.mediaSourceId);
+    if (!Array.isArray(result?.MediaSources)) return reject(403);
+    const matches = result.MediaSources.filter(row => row?.Id === selected.mediaSourceId);
+    if (matches.length !== 1) return reject(403);
+    const [source] = matches;
     /** @type {{Type?: string, Index?: number, IsEncrypted?: boolean, IsExternal?: boolean}[]} */
     const streams = Array.isArray(source?.MediaStreams) ? source.MediaStreams : [];
-    const audio = streams.filter(s => s.Type === 'Audio' && !s.IsExternal && Number.isSafeInteger(s.Index));
+    if (streams.some(s => !s || typeof s.Type !== 'string')) return reject(403);
+    const audio = streams.filter(s => s.Type === 'Audio' && !s.IsExternal);
+    if (audio.some(s => !Number.isSafeInteger(s.Index))) return reject(403);
+    const audioStreamIndices = audio.map(s => Number(s.Index)).sort((a, b) => a - b);
+    const embedded = new Set(audioStreamIndices);
     if (result.ErrorCode || source?.SupportsDirectPlay !== true || source.RequiresOpening || source.IsInfiniteStream
       || source.IsEncrypted || source.DrmInfos?.length || !/^(?:mkv|matroska)$/i.test(source.Container)
       || streams.some(s => s.IsEncrypted) || !streams.some(s => s.Type === 'Video' && !s.IsExternal)
-      || audio.length < 2 || !audio.some(s => s.Index === selected.audioStreamIndex)) return reject(403);
+      || streams.some(s => (s.IsExternal || s.Type !== 'Audio') && s.Index !== undefined && embedded.has(s.Index))
+      || audioStreamIndices.length !== selected.audioStreamIndices.length
+      || audioStreamIndices.some((index, i) => index !== selected.audioStreamIndices[i])) return reject(403);
 
     const media = new URL('Videos/' + selected.itemId + '/stream', profile.source);
     media.search = new URLSearchParams({ Static: 'true', MediaSourceId: selected.mediaSourceId,
@@ -190,6 +205,6 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
       signingSecret: env.PROXY_SIGNING_SECRET, sealingSecret: env.PROXY_SEALING_SECRET });
     options.signal.throwIfAborted();
     if (!stillApproved()) return reject(403);
-    return Response.json({ endpoint, expiresAtMs: (now + ttlSeconds) * 1000 }, { headers });
+    return Response.json({ endpoint, audioStreamIndices, expiresAtMs: (now + ttlSeconds) * 1000 }, { headers });
   } catch { return reject(502); }
 }
