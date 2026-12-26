@@ -400,7 +400,10 @@ export function createProxyFetchHandler() {
     let rangeLength;
     const multipart = clientRange?.includes(',') && !bounds &&
       /^multipart\/byteranges\s*;/iu.test(upstreamRes.headers.get('Content-Type') ?? '');
-    if (upstreamRes.status === 206 && multipart && !matchesMediaValidator(clientIfRange, upstreamRes.headers)) {
+    // A 200 response may be a replacement after an If-Range mismatch. It
+    // still has to identify one file before we relay its version headers.
+    if ((upstreamRes.status === 200 || multipart) &&
+      !matchesMediaValidator(upstreamRes.status === 206 ? clientIfRange : null, upstreamRes.headers)) {
       discardResponse(upstreamRes);
       return new Response(null, { status: 502, headers: corsHeaders });
     }

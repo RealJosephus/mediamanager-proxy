@@ -93,13 +93,19 @@ export function mediaModificationDate(value) {
 }
 
 /**
+ * A raw range and a filtered Cluster can be read from separate origins.
+ * Verify that the reported version is unambiguous even on the first read.
+ * Fetch joins duplicate headers with commas, which are also legal inside
+ * an opaque tag and inside a single HTTP date.
  * @param {string | null | undefined} validator
  * @param {Headers} headers
  */
 export function matchesMediaValidator(validator, headers) {
+  const tag = headers.get('ETag'), modified = headers.get('Last-Modified');
+  if (tag !== null && !/^(?:W\/)?"[\x21\x23-\x7e\x80-\xff]*"$/u.test(tag)) return false;
+  if (modified !== null && !mediaModificationDate(modified)) return false;
   if (validator == null) return true;
-  if (/^"[\x21\x23-\x7e\x80-\xff]*"$/u.test(validator)) return headers.get('ETag') === validator;
-  return mediaModificationDate(headers.get('Last-Modified')) === validator;
+  return validator === modified || validator === tag && tag.startsWith('"');
 }
 
 /**

@@ -122,6 +122,15 @@ test('partial reads require the exact strong tag or the same HTTP last modificat
     assert.equal(mediaRangeLength('bytes=2-4', bad, headers), undefined);
   headers.delete('Last-Modified');
   assert.equal(mediaRangeLength('bytes=2-4', date, headers), undefined);
+  for (const tag of ['"v1,part2"', 'W/"v1,part2"']) {
+    headers.set('ETag', tag);
+    headers.set('Last-Modified', date);
+    assert.equal(mediaRangeLength('bytes=2-4', date, headers), 3n);
+    assert.equal(mediaRangeLength('bytes=2-4', tag, headers), tag.startsWith('W/') ? undefined : 3n);
+    headers.append('ETag', tag);
+    assert.equal(mediaRangeLength('bytes=2-4', date, headers), undefined);
+    assert.equal(mediaRangeLength('bytes=2-4', null, headers), undefined);
+  }
 });
 
 test('a range cannot complete until the origin has ended cleanly', async () => {
@@ -177,7 +186,7 @@ test('a complete Cluster cannot disguise a truncated or oversized full-file stri
   }
 });
 
-test('raw reads and filtering never relabel an already transformed origin as original media', async () => {
+test('raw reads and filtering reject transformed media and ambiguous origin versions before streaming', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
     upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
@@ -188,7 +197,8 @@ test('raw reads and filtering never relabel an already transformed origin as ori
     });
     for (const [name, value] of [['X-Stream-Source-ETag', '"old"'], ['X-Stream-Raw-Bytes', '5'],
       ['X-Stream-Stripped-Tracks', '3'], ['X-Stream-Stripped-Bytes', '1'], ['X-Stream-Window-Layout', 'sparse'],
-      ['X-Stream-Keep-Tracks', '1'], ['X-Stream-Retained-Bytes', '5']]) {
+      ['X-Stream-Keep-Tracks', '1'], ['X-Stream-Retained-Bytes', '5'], ['ETag', '"v1", "v2"'],
+      ['ETag', 'W/"v1", W/"v1"'], ['Last-Modified', 'Sun, 06 Nov 1994 08:49:37 GMT, Sun, 06 Nov 1994 08:49:38 GMT']]) {
       let cancelled = false;
       const result = await handle(request, {
         PROXY_SIGNING_SECRET: secret,
