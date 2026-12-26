@@ -104,7 +104,7 @@ export function matchesMediaValidator(validator, headers) {
 
 /**
  * A 416 for a satisfiable single range must not signal end of media.
- * @param {string | null} requested
+ * @param {string | null | undefined} requested
  * @param {Headers} headers
  */
 export function confirmsEndOfMedia(requested, headers) {

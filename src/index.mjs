@@ -24,4 +24,4 @@ export {
   parseKeepTracksParam,
 } from './proxy-handler.mjs';
 
-export { exactMediaBody, hasMediaTransform, matchesMediaValidator, mediaModificationDate, mediaRangeLength } from './media-range.mjs';
+export { confirmsEndOfMedia, exactMediaBody, hasMediaTransform, matchesMediaValidator, mediaModificationDate, mediaRangeLength } from './media-range.mjs';

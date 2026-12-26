@@ -2,7 +2,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSignedProxyUrl, createProxyFetchHandler, exactMediaBody, mediaRangeLength } from '../src/index.mjs';
+import { buildSignedProxyUrl, confirmsEndOfMedia, createProxyFetchHandler, exactMediaBody, mediaRangeLength } from '../src/index.mjs';
 import { requestBody } from '../src/media-range.mjs';
 
 test('a paused request neither pulls ahead nor waits on a stuck storage cancellation', { timeout: 5000 }, async () => {
@@ -235,6 +235,14 @@ test('a multipart body cannot supply a single range or an entire media file', as
       assert.equal(response.status, 502);
       assert.equal(response.headers.has('Content-Range'), false);
     }
+  }
+});
+
+test('public end-of-media checks preserve the full file length and reject a reversed or missing range', () => {
+  const headers = new Headers({ 'Content-Range': 'bytes */9007199254740993' });
+  assert.equal(confirmsEndOfMedia('bytes=9007199254740993-', headers), true);
+  for (const range of [undefined, 'bytes=9007199254740992-', 'bytes=9007199254740993-1', 'bytes=-1', 'bytes=0-1,2-3']) {
+    assert.equal(confirmsEndOfMedia(range, headers), false);
   }
 });
 
