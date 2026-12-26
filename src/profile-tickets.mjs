@@ -1,5 +1,6 @@
 // @ts-check
 import { buildSignedProxyUrl, profileSessionDeviceId } from './crypto-ticket.mjs';
+import { discardResponse, fetchForRequest, requestBody } from './media-range.mjs';
 
 export const issuerSuffix = 'mediamanager-proxy/tickets';
 const ttlSeconds = 300;
@@ -61,23 +62,34 @@ export function profileTicketAllowed(request, env, ticket) {
   } catch { return false; }
 }
 
-/** @param {Request} request */
-async function readSelection(request) {
-  if (!request.headers.get('Content-Type')?.match(/^application\/json(?:;|$)/i)) throw Error();
-  const reader = request.body?.getReader();
-  if (!reader) throw Error();
-  const decoder = new TextDecoder();
+// A fetch implementation can ignore the signal after delivering headers. The
+// same deadline must cover split and chunked bodies, including stale replies.
+/** @param {Request | Response} message @param {AbortSignal} signal @param {number} limit */
+async function readJson(message, signal, limit) {
+  if (!message.body) throw Error();
+  const reader = requestBody(message.body, signal).getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: true });
   let bytes = 0, json = '';
   try {
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > 8192) throw Error();
+      if (bytes > limit) throw Error();
       json += decoder.decode(value, { stream: true });
     }
-  } finally { await reader.cancel(); reader.releaseLock(); }
-  const data = JSON.parse(json + decoder.decode());
+    signal.throwIfAborted();
+    return JSON.parse(json + decoder.decode());
+  } finally {
+    void reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
+}
+
+/** @param {Request} request */
+async function readSelection(request) {
+  if (!request.headers.get('Content-Type')?.match(/^application\/json(?:;|$)/i)) throw Error();
+  const data = await readJson(request, request.signal, 8192);
   for (const id of [data.userId, data.itemId, data.mediaSourceId, data.playSessionId, data.deviceId]) {
     if (typeof id !== 'string' || !identifier.test(id)) throw Error();
   }
@@ -108,6 +120,12 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
     return row.userId === selected.userId && issuer.host === url.host && issuer.pathname === url.pathname;
   });
   if (!profile || !allowedSource(new URL(profile.source))) return reject(403);
+  const currentGrant = grant(profile), streamUrl = config.stream.href;
+  function stillApproved() {
+    const current = configuration(env);
+    return profileOriginAllowed(env, origin) && current.stream.href === streamUrl
+      && current.profiles.some(row => grant(row) === currentGrant);
+  }
   const fetchImpl = env.upstreamFetch ?? fetch;
   const auth = {
     Authorization: `MediaBrowser Client="MediaManager Proxy", DeviceId="${selected.deviceId}", Token="${token}"`,
@@ -123,19 +141,21 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
       const device = await profileSessionDeviceId(profile.source, token, env.PROXY_SIGNING_SECRET);
       const sessionsUrl = new URL('Sessions', profile.source);
       sessionsUrl.searchParams.set('DeviceId', device);
-      const sessions = await fetchImpl(sessionsUrl, { ...options, headers: {
+      if (!stillApproved()) return reject(403);
+      const sessions = await fetchForRequest(fetchImpl, sessionsUrl, { ...options, headers: {
         'X-Emby-Token': token,
         'X-Emby-Authorization': `MediaBrowser Client="MediaManager Proxy", Device="MediaManager Proxy", DeviceId="${device}", Version="1"`,
       } });
-      if (!sessions.ok) { await sessions.body?.cancel(); return reject(sessions.status === 401 ? 401 : 403); }
-      const rows = await sessions.json();
+      if (!sessions.ok) { discardResponse(sessions); return reject(sessions.status === 401 ? 401 : 403); }
+      const rows = await readJson(sessions, options.signal, 8 * 1024 * 1024);
       if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.DeviceId !== device
         || rows[0]?.Client !== 'MediaManager Proxy' || rows[0]?.UserId !== profile.userId) return reject(403);
       userPath = 'Users/' + profile.userId;
     }
-    const me = await fetchImpl(new URL(userPath, profile.source), options);
-    if (!me.ok) { await me.body?.cancel(); return reject(me.status === 401 ? 401 : 403); }
-    const user = await me.json();
+    if (!stillApproved()) return reject(403);
+    const me = await fetchForRequest(fetchImpl, new URL(userPath, profile.source), options);
+    if (!me.ok) { discardResponse(me); return reject(me.status === 401 ? 401 : 403); }
+    const user = await readJson(me, options.signal, 8 * 1024 * 1024);
     if (user.Id !== profile.userId || user.Policy?.IsDisabled || user.Policy?.EnableMediaPlayback !== true
       || user.Policy.EnableRemoteAccess === false) return reject(403);
     // Check this edition from the proxy egress with the player's actual direct-play profile.
@@ -144,10 +164,11 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
     info.search = new URLSearchParams({ UserId: profile.userId, MediaSourceId: selected.mediaSourceId,
       IsPlayback: 'true', AutoOpenLiveStream: 'false', EnableDirectPlay: 'true', EnableDirectStream: 'false',
       EnableTranscoding: 'false', AudioStreamIndex: String(selected.audioStreamIndex) }).toString();
-    const permission = await fetchImpl(info, { ...options, method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+    if (!stillApproved()) return reject(403);
+    const permission = await fetchForRequest(fetchImpl, info, { ...options, method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
       body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [selected.directPlayProfile] } }) });
-    if (!permission.ok) { await permission.body?.cancel(); return reject(permission.status === 401 ? 401 : 403); }
-    const result = await permission.json();
+    if (!permission.ok) { discardResponse(permission); return reject(permission.status === 401 ? 401 : 403); }
+    const result = await readJson(permission, options.signal, 8 * 1024 * 1024);
     const source = result.MediaSources?.find((/** @type {{ Id?: string }} */ row) => row.Id === selected.mediaSourceId);
     /** @type {{Type?: string, Index?: number, IsEncrypted?: boolean, IsExternal?: boolean}[]} */
     const streams = Array.isArray(source?.MediaStreams) ? source.MediaStreams : [];
@@ -161,10 +182,14 @@ export async function issueProfileTicket(request, env, headers, allowedSource) {
     media.search = new URLSearchParams({ Static: 'true', MediaSourceId: selected.mediaSourceId,
       DeviceId: selected.deviceId, PlaySessionId: selected.playSessionId }).toString();
     const now = env.nowEpochSeconds?.() ?? Math.floor(Date.now() / 1000);
+    options.signal.throwIfAborted();
+    if (!stillApproved()) return reject(403);
     const endpoint = await buildSignedProxyUrl({ proxyBaseUrl: new URL('.', config.stream).href, upstreamUrl: media.href,
       upstreamHeaders: { ...auth, 'User-Agent': playerAgents[profile.kind ?? 'jellyfin'] },
-      profileGrant: grant(profile), mode: 'client-proxy', origin, nowEpochSeconds: now, ttlSeconds,
+      profileGrant: currentGrant, mode: 'client-proxy', origin, nowEpochSeconds: now, ttlSeconds,
       signingSecret: env.PROXY_SIGNING_SECRET, sealingSecret: env.PROXY_SEALING_SECRET });
+    options.signal.throwIfAborted();
+    if (!stillApproved()) return reject(403);
     return Response.json({ endpoint, expiresAtMs: (now + ttlSeconds) * 1000 }, { headers });
   } catch { return reject(502); }
 }

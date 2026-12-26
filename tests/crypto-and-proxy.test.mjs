@@ -46,6 +46,62 @@ test('authenticated health checks verify delivery credentials without contacting
   assert.equal(await denied.text(), '');
 });
 
+test('issuer disconnects and revoked approvals stop account and playback reads even with a non-cooperative transport', {
+  timeout: 5000,
+}, async () => {
+  const source = 'https://library.example/subpath/', origin = 'https://player.example';
+  const profile = { source, userId: 'viewer', revision: 'approval' };
+  const issuer = source + 'mediamanager-proxy/tickets';
+  const selection = { userId: 'viewer', itemId: 'film', mediaSourceId: 'edition', playSessionId: 'session', deviceId: 'player',
+    audioStreamIndex: 1, directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } };
+  const user = { Id: 'viewer', Policy: { EnableMediaPlayback: true } };
+  for (const phase of ['session', 'identity', 'permission', 'late', 'revoked', 'denied', 'oversized']) {
+    let queries = 0, cancelled = 0;
+    const lifetime = new AbortController();
+    /** @type {() => void} */
+    let ready = () => assert.fail('Unexpected authorization request');
+    const started = new Promise(resolve => { ready = () => resolve(undefined); });
+    /** @type {(response: Response) => void} */
+    let deliver = () => assert.fail('Unexpected late response');
+    const response = () => new Response(new ReadableStream({
+      pull(controller) {
+        if (phase === 'oversized') controller.enqueue(new Uint8Array(1024 * 1024));
+        else ready();
+      },
+      cancel() { cancelled++; return new Promise(() => {}); },
+    }), { status: phase === 'denied' ? 401 : 200 });
+    /** @type {import('../src/proxy-handler.mjs').ProxyEnv} */
+    const env = {
+      PROXY_SIGNING_SECRET: SIGN_SECRET, PROXY_SEALING_SECRET: SEAL_SECRET, ALLOWED_ORIGINS: origin,
+      CLIENT_PROXY_PUBLIC_URL: 'https://edge.example/proxy/',
+      CLIENT_PROXY_PROFILES: JSON.stringify([{ ...profile, kind: phase === 'session' ? 'emby' : 'jellyfin' }]),
+      async upstreamFetch() {
+        queries++;
+        if (phase === 'permission' && queries === 1) return Response.json(user);
+        if (phase === 'revoked') { env.CLIENT_PROXY_PROFILES = '[]'; return Response.json(user); }
+        if (phase === 'late') return new Promise(resolve => { deliver = resolve; ready(); });
+        return response();
+      },
+    };
+    const result = worker.fetch(new Request(issuer, { method: 'POST', signal: lifetime.signal,
+      headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'user-session' },
+      body: JSON.stringify(selection) }), env);
+    if (!['revoked', 'oversized', 'denied'].includes(phase)) {
+      await started;
+      lifetime.abort();
+    }
+    const denied = await result;
+    assert.equal(denied.status, phase === 'revoked' ? 403 : phase === 'denied' ? 401 : 502, phase);
+    assert.equal(await denied.text(), '');
+    if (phase === 'late') {
+      deliver(response());
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    assert.equal(cancelled, phase === 'revoked' ? 0 : 1, phase);
+    assert.equal(queries, phase === 'permission' ? 2 : 1, phase);
+  }
+});
+
 test('profile issuer checks current source permissions and binds finite reads to the active grant, edition and player origin', async () => {
   const source = 'https://library.example/emby/', origin = 'https://player.example';
   const profile = { source, userId: 'viewer', revision: 'approval-1' };
