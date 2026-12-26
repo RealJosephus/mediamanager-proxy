@@ -78,6 +78,11 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
     ]);
 
     const sourceBytes = new Uint8Array(await readFile(sourceMkv));
+    const audioProbe = await execFileAsync('ffprobe', [
+      '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', sourceMkv,
+    ]);
+    const audioStreamIndices = audioProbe.stdout.trim().split(/\s+/u).map(Number);
+    assert.deepEqual(audioStreamIndices, [1, 2]);
     const fontOffset = Buffer.from(sourceBytes).indexOf(font);
     assert.ok(fontOffset > 0);
     assert.ok(sourceBytes.byteLength > 200_000, 'Expected bulky multi-track Matroska fixture');
@@ -236,11 +241,13 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       assert.ok(windows.length >= 2, 'Expected multiple Clusters in fixture');
       const issued = await edge.dispatchFetch(source + 'mediamanager-proxy/tickets', {
         method: 'POST', headers: { Origin: playerOrigin, 'Content-Type': 'application/json', 'X-Emby-Token': 'viewer-session' },
-        body: JSON.stringify({ itemId: 'movie', mediaSourceId: 'edition', userId: 'viewer', audioStreamIndex: 1,
+        body: JSON.stringify({ itemId: 'movie', mediaSourceId: 'edition', userId: 'viewer', audioStreamIndex: 1, audioStreamIndices,
           playSessionId: 'playing', deviceId: 'test-device', directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac,pcm_s24le' } }),
       });
       assert.equal(issued.status, 200);
-      const { endpoint } = /** @type {{endpoint: string}} */ (await issued.json());
+      const approval = /** @type {{endpoint: string, audioStreamIndices: number[]}} */ (await issued.json());
+      assert.deepEqual(approval.audioStreamIndices, audioStreamIndices);
+      const { endpoint } = approval;
       const last = fontOffset + font.length - 1;
       const fontRead = { headers: { Origin: playerOrigin, Range: `bytes=${fontOffset}-${last}`, 'If-Range': '"origin-mkv"' } };
       for (const response of [await fetch(signedUrl, fontRead), await edge.dispatchFetch(endpoint, fontRead)]) {
