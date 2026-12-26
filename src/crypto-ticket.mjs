@@ -1,5 +1,7 @@
 // @ts-check
 
+import { checkedTracks } from './track-selection.mjs';
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
@@ -176,7 +178,7 @@ export async function signProxyTicket(payload, signingSecret) {
     ...(payload.sealedUrl ? { su: payload.sealedUrl } : { url: payload.url }),
     exp: Math.floor(payload.exp),
     ...(payload.sealedHeaders ? { sh: payload.sealedHeaders } : {}),
-    ...(payload.keepTracks?.length ? { kt: payload.keepTracks.map(Number).filter(n => Number.isInteger(n) && n > 0) } : {}),
+    ...(payload.keepTracks === undefined ? {} : { kt: checkedTracks(payload.keepTracks) }),
     ...(payload.mode ? { m: payload.mode } : {}),
     ...(payload.origin ? { o: payload.origin } : {}),
   };
@@ -221,7 +223,7 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
     exp: decoded.exp,
     profileGrant: sealed?.profileGrant,
     sealedHeaders: typeof decoded.sh === 'string' ? decoded.sh : undefined,
-    keepTracks: Array.isArray(decoded.kt) ? decoded.kt.filter((/** @type {unknown} */ n) => typeof n === 'number' && Number.isInteger(n) && n > 0) : undefined,
+    keepTracks: decoded.kt === undefined ? undefined : checkedTracks(decoded.kt),
     mode: decoded.m === 'server-proxy' || decoded.m === 'redirect-proxy' || decoded.m === 'client-proxy' ? decoded.m : undefined,
     origin: typeof decoded.o === 'string' ? decoded.o : undefined,
   };

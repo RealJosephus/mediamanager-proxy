@@ -7,16 +7,58 @@ import {
   concatUint8Arrays,
   fromBase64Url,
   isPrivateOrLoopbackHost,
+  parseKeepTracksParam,
   sealUpstreamHeaders,
   signProxyTicket,
   unsealUpstreamHeaders,
   verifyProxyTicket,
 } from '../src/index.mjs';
 import { createNodeProxyServer } from '../src/node-server.mjs';
+import { makeCluster, makeElement } from './cluster-window.mjs';
 import worker from '../src/worker.mjs';
 
 const SIGN_SECRET = 'test-signing-secret-32-chars-minimum!!';
 const SEAL_SECRET = 'test-sealing-secret-32-chars-minimum!!';
+
+test('one-byte chunks keep full Matroska track numbers across ticket, query and header selections', async () => {
+  const numbers = [257, 65540, 4294967295];
+  assert.deepEqual(parseKeepTracksParam('257,65540,257,4294967295'), numbers);
+  assert.equal(parseKeepTracksParam('1,4294967296'), undefined);
+  const origin = 'https://storage.example/file.mkv';
+  for (const keepTracks of [[], [0], [1, -3], [256, 2.5], [4294967296], Array(256).fill(1)]) {
+    await assert.rejects(signProxyTicket({ url: origin, exp: 9999, keepTracks }, SIGN_SECRET), /track/);
+  }
+  const cluster = makeCluster(0, [
+    makeElement([0xa3], Uint8Array.of(0x41, 1, 0, 0, 0x80, 0x61)),
+    makeElement([0xa3], Uint8Array.of(0x21, 0, 4, 0, 0, 0x80, 0x62)),
+    makeElement([0xa0], makeElement([0xa1], Uint8Array.of(8, 255, 255, 255, 255, 0, 0, 0, 0x63))),
+  ]);
+  const endpoint = new URL(await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example/', upstreamUrl: origin,
+    signingSecret: SIGN_SECRET, keepTracks: numbers.slice(0, 1), nowEpochSeconds: 1000 }));
+  endpoint.searchParams.set('window', '0-' + (cluster.length - 1));
+  const env = {
+    PROXY_SIGNING_SECRET: SIGN_SECRET, nowEpochSeconds: () => 1000,
+    upstreamFetch: async () => new Response(new ReadableStream({
+      start(controller) {
+        for (const byte of cluster) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      },
+    }), { status: 206, headers: { 'Content-Range': 'bytes 0-' + (cluster.length - 1) + '/' + cluster.length } }),
+  };
+  for (const [i, number] of numbers.entries()) {
+    const url = new URL(endpoint), headers = new Headers();
+    if (i === 1) url.searchParams.set('keepTracks', String(number));
+    if (i === 2) headers.set('X-Stream-Strip-Tracks', String(number));
+    for (const sparse of [false, true]) {
+      if (sparse) url.searchParams.set('layout', 'sparse');
+      const response = await worker.fetch(new Request(url, { headers }), env);
+      assert.equal(response.status, 200);
+      assert.equal(response.headers.get('X-Stream-Keep-Tracks'), String(number));
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      assert.deepEqual([...bytes].filter(b => b >= 0x61 && b <= 0x63), [0x61 + i]);
+    }
+  }
+});
 
 test('authenticated health checks verify delivery credentials without contacting an upstream or exposing media', async () => {
   const nonce = crypto.randomUUID();
@@ -427,7 +469,7 @@ test('Cloudflare Worker fetch handler enforces CORS, SSRF, sealed headers, Range
     winUrl.href + '&layout=sparse&strip=0', winUrl.href + '&layout=sparse&layout=sparse',
     winUrl.href + '&strip=0', signedUrl + '&window=', signedUrl + '&window=0-3',
     winUrl.href + '&window=0-9', winUrl.href + '&keepTracks=1&keepTracks=2',
-    ...['', '1,', '1,0', '1,256', '1,2.0', '1,3e0', '0x10', '1,'.repeat(255) + '1']
+    ...['', '1,', '1,0', '1,4294967296', '1,00000000001', '1,2.0', '1,3e0', '0x10', '1,'.repeat(255) + '1']
       .map(value => winUrl.href + '&keepTracks=' + value)]) {
     assert.equal((await worker.fetch(new Request(target), env)).status, 400);
   }

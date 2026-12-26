@@ -3,6 +3,7 @@
 import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
   mediaModificationDate, mediaRangeLength, requestBody } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
+import { maxSelection, trackNumber } from './track-selection.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
 
@@ -80,7 +81,7 @@ export function isPrivateOrLoopbackHost(hostname) {
 export function parseKeepTracksParam(raw) {
   if (!raw || !raw.trim()) return undefined;
   const parts = raw.split(',').map(part => part.trim());
-  if (parts.length > 255 || parts.some(part => !/^\d{1,3}$/u.test(part) || +part < 1 || +part > 255)) return;
+  if (parts.length > maxSelection || parts.some(part => !/^\d{1,10}$/u.test(part) || !trackNumber(Number(part)))) return;
   return [...new Set(parts.map(Number))];
 }
 
