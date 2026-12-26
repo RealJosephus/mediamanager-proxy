@@ -91,6 +91,12 @@ export function requestBody(body, signal, readTimeout = 0) {
   }, { highWaterMark: 0 });
 }
 
+/** Apply the same pull deadline on the edge and a server relaying the edge response.
+ * @param {ReadableStream<Uint8Array>} body @param {AbortSignal} signal */
+export function mediaResponseBody(body, signal) {
+  return requestBody(body, signal, 15000);
+}
+
 const transformHeaders = ['X-Stream-Raw-Bytes', 'X-Stream-Retained-Bytes', 'X-Stream-Stripped-Tracks',
   'X-Stream-Keep-Tracks', 'X-Stream-Window-Range', 'X-Stream-Window-Layout',
   'X-Stream-Source-ETag', 'X-Stream-Source-Last-Modified'];

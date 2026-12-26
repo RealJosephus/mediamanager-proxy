@@ -1,7 +1,7 @@
 // @ts-check
 
 import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
-  mediaModificationDate, mediaRangeLength, requestBody } from './media-range.mjs';
+  mediaModificationDate, mediaRangeLength, mediaResponseBody } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { maxSelection, trackNumber } from './track-selection.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
@@ -447,7 +447,7 @@ export function createProxyFetchHandler() {
       let body = request.method === 'HEAD' ? null : upstreamRes.body;
       if (body && rangeLength !== undefined) body = exactMediaBody(body, rangeLength);
       else if (body && upstreamContentLength) body = exactMediaBody(body, BigInt(upstreamContentLength));
-      return new Response(body && requestBody(body, request.signal, 15000), {
+      return new Response(body && mediaResponseBody(body, request.signal), {
         status: upstreamRes.status,
         headers: outHeaders,
       });
@@ -485,7 +485,7 @@ export function createProxyFetchHandler() {
     const input = !windowBounds && upstreamContentLength !== null
       ? exactMediaBody(raw, BigInt(upstreamContentLength)) : raw;
     const strippedBody = input.pipeThrough(stream);
-    return new Response(requestBody(strippedBody, request.signal, 15000), {
+    return new Response(mediaResponseBody(strippedBody, request.signal), {
       status: 200,
       headers: outHeaders,
     });

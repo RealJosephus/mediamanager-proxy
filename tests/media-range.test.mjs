@@ -2,8 +2,7 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSignedProxyUrl, confirmsEndOfMedia, createProxyFetchHandler, exactMediaBody, mediaRangeLength } from '../src/index.mjs';
-import { requestBody } from '../src/media-range.mjs';
+import { buildSignedProxyUrl, confirmsEndOfMedia, createProxyFetchHandler, exactMediaBody, mediaRangeLength, mediaResponseBody } from '../src/index.mjs';
 
 test('only an outstanding media pull has a deadline and empty chunks cannot renew it', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -15,7 +14,7 @@ test('only an outstanding media pull has a deadline and empty chunks cannot rene
     },
     cancel() { releases++; return new Promise(() => {}); },
   }, { highWaterMark: 0 });
-  const reader = requestBody(source, t.signal, 15000).getReader();
+  const reader = mediaResponseBody(source, t.signal).getReader();
   t.mock.timers.tick(60000);
   assert.equal(pulls, 0);
   assert.deepEqual((await reader.read()).value, Uint8Array.of(17));
@@ -97,7 +96,7 @@ test('a paused request neither pulls ahead nor waits on a stuck storage cancella
       },
       cancel() { releases++; return new Promise(() => {}); },
     }, { highWaterMark: 0 });
-    const reader = requestBody(source, lifetime.signal).getReader();
+    const reader = mediaResponseBody(source, lifetime.signal).getReader();
     assert.equal(pulls, 0);
     assert.deepEqual((await reader.read()).value, Uint8Array.of(17));
     await Promise.resolve();
