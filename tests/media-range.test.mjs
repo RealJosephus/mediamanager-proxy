@@ -2,7 +2,41 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { buildSignedProxyUrl, confirmsEndOfMedia, createProxyFetchHandler, exactMediaBody, mediaRangeLength, mediaResponseBody } from '../src/index.mjs';
+import { buildSignedProxyUrl, confirmsEndOfMedia, createProxyFetchHandler, discardResponse,
+  exactMediaBody, fetchForRequest, mediaRangeLength, mediaResponseBody } from '../src/index.mjs';
+
+test('a relay can abandon one open, reject a second response and consume a third independently', { timeout: 5000 }, async () => {
+  /** @type {(response: Response) => void} */
+  let deliver = () => {};
+  /** @type {Promise<Response>} */
+  const pending = new Promise(resolve => { deliver = resolve; });
+  const first = new AbortController();
+  const second = new AbortController();
+  let releases = 0, requests = 0;
+  const body = () => new ReadableStream({
+    cancel() { releases++; return new Promise(() => {}); },
+  }, { highWaterMark: 0 });
+  const open = (/** @type {AbortSignal} */ signal) => fetchForRequest(async () => {
+    requests++;
+    if (requests === 1) return pending;
+    if (requests === 2) return new Response(body(), { status: 416 });
+    return new Response('current');
+  }, new URL('https://edge.example/stream'), { signal });
+  const late = open(first.signal);
+  first.abort(new DOMException('Opening expired', 'TimeoutError'));
+  await assert.rejects(late, { name: 'TimeoutError' });
+  await assert.rejects(open(first.signal), { name: 'TimeoutError' });
+  const rejected = await open(second.signal);
+  assert.equal(rejected.status, 416);
+  discardResponse(rejected);
+  assert.equal(releases, 1);
+  const live = await open(second.signal);
+  deliver(new Response(body()));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(releases, 2);
+  assert.equal(await live.text(), 'current');
+  assert.equal(requests, 3);
+});
 
 test('only an outstanding media pull has a deadline and empty chunks cannot renew it', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

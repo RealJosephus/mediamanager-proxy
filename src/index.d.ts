@@ -92,6 +92,11 @@ export declare function mediaModificationDate(value: unknown): string | undefine
 export declare function mediaRangeLength(requested: string | null | undefined, validator: string | null | undefined,
   headers: Headers, options?: { exact?: boolean; requireTotal?: boolean }): bigint | undefined;
 export declare function exactMediaBody(body: ReadableStream<Uint8Array>, length: bigint): ReadableStream<Uint8Array>;
+/** Stop waiting on abort and cancel any response that arrives after the request ended. */
+export declare function fetchForRequest(fetchImpl: typeof fetch, url: string | URL,
+  init: RequestInit & { signal: AbortSignal }): Promise<Response>;
+/** Release an unconsumed response without waiting for remote cleanup. */
+export declare function discardResponse(response: Response): void;
 /** Cancel a paused body on abort and stop a pending pull after fifteen seconds without data. */
 export declare function mediaResponseBody(body: ReadableStream<Uint8Array>, signal: AbortSignal): ReadableStream<Uint8Array>;
 export declare function hasMediaTransform(headers: Headers): boolean;
