@@ -107,6 +107,38 @@ test('strips unselected SimpleBlock and BlockGroup tracks identically across 1-b
   }
 });
 
+test('one source chunk emits one view per contiguous run without bridging removed audio', async () => {
+  const kept = Array.from({ length: 240 }, (_, index) => makeSimpleBlock(1, index, 224, 0x11));
+  const removed = makeSimpleBlock(2, 120, 512, 0xf2);
+  const bytes = makeCluster(0, [...kept.slice(0, 120), removed, ...kept.slice(120)]);
+  const storage = new Uint8Array(bytes.length + 36).fill(0xcc);
+  storage.set(bytes, 19);
+  const input = storage.subarray(19, 19 + bytes.length);
+  for (const sparse of [false, true]) {
+    const parser = new MatroskaClusterStripper([1], bytes.length, sparse);
+    /** @type {Uint8Array[]} */
+    const expected = [];
+    parser.push(bytes, part => expected.push(part));
+    parser.finish();
+    const { stream, getStats } = createMatroskaStripStream({ keepTracks: [1], windowLength: bytes.length, preserveOffsets: sparse });
+    const reader = new ReadableStream({ start(controller) { controller.enqueue(input); controller.close(); } }).pipeThrough(stream).getReader();
+    /** @type {Uint8Array[]} */
+    const parts = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+    }
+    const spans = parts.filter(part => part.buffer === storage.buffer);
+    assert.equal(spans.length, 2);
+    assert.equal(spans[1].byteOffset - spans[0].byteOffset - spans[0].byteLength, removed.length);
+    assert.equal(parts.length, sparse ? 4 : 3);
+    assert.deepEqual(getStats(), parser.stats());
+    const total = getStats().retainedBytes;
+    assert.deepEqual(concatUint8Arrays(parts, total), concatUint8Arrays(expected, total));
+  }
+});
+
 test('single 4 MiB Blu-ray Cluster window strips redundant lossless tracks in < 2 ms CPU time', () => {
   const windowBuf = bluRayWindow();
   assert.ok(windowBuf.byteLength > 4 * 1024 * 1024);

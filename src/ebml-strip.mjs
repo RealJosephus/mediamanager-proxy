@@ -10,16 +10,7 @@ import { checkedTrackSet } from './track-selection.mjs';
 export { concatUint8Arrays };
 export { vintWidth } from './matroska-elements.mjs';
 
-/**
- * @typedef {Object} MatroskaStripStats
- * @property {number} rawBytes
- * @property {number} retainedBytes
- * @property {number} strippedBytes
- * @property {number} retainedBlocks
- * @property {number} strippedBlocks
- * @property {number} clustersEmitted
- * @property {number[]} strippedTrackNumbers
- */
+/** @typedef {ReturnType<MatroskaClusterStripper['stats']>} MatroskaStripStats */
 
 export class MatroskaClusterStripper {
   /** @type {ReadonlySet<number>} */
@@ -79,7 +70,6 @@ export class MatroskaClusterStripper {
     if (this.#clusterEnd === Infinity) this.#closeCluster();
   }
 
-  /** @returns {MatroskaStripStats} */
   stats() {
     return {
       rawBytes: this.#position + this.#scratchLen, retainedBytes: this.#retainedBytes, strippedBytes: this.#strippedBytes,
@@ -263,16 +253,30 @@ export function createMatroskaStripStream(options) {
   const stripper = new MatroskaClusterStripper(options.keepTracks, options.windowLength, !!options.preserveOffsets);
   /** @type {TransformStream<Uint8Array, Uint8Array>} */
   const stream = new TransformStream({
-    transform(chunk, controller) { stripper.push(chunk, slice => controller.enqueue(slice)); },
+    transform(chunk, controller) {
+      // Emit one view per contiguous source span. Flush before generated
+      // headers, gap markers and the end of this input, even during a frame.
+      let start = 0, end = 0;
+      const flush = () => { if (end > start) controller.enqueue(chunk.subarray(start, end)); };
+      stripper.push(chunk, slice => {
+        const offset = slice.byteOffset - chunk.byteOffset;
+        if (slice.buffer !== chunk.buffer) {
+          flush();
+          start = end = 0;
+          controller.enqueue(slice);
+          return;
+        }
+        if (offset !== end) { flush(); start = offset; }
+        end = offset + slice.byteLength;
+      });
+      flush();
+    },
     flush() {
       stripper.finish();
       options.onStats?.(stripper.stats());
     },
   });
-  return {
-    stream,
-    getStats: () => stripper.stats(),
-  };
+  return { stream, getStats: () => stripper.stats() };
 }
 
 /**
@@ -287,13 +291,7 @@ export function stripMatroskaClusterBuffer(input, keepTracks, options) {
   /** @type {Uint8Array[]} */
   const slices = [];
   let total = 0;
-  stripper.push(input, slice => {
-    slices.push(slice);
-    total += slice.byteLength;
-  });
+  stripper.push(input, slice => { slices.push(slice); total += slice.byteLength; });
   stripper.finish();
-  return {
-    output: slices.length === 1 ? slices[0] : concatUint8Arrays(slices, total),
-    stats: stripper.stats(),
-  };
+  return { output: slices.length === 1 ? slices[0] : concatUint8Arrays(slices, total), stats: stripper.stats() };
 }
