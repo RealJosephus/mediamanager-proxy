@@ -46,6 +46,70 @@ export const TOP_LEVEL_4BYTE_IDS = new Set([
 // carry the original index, including any per-track cue positions.
 export const STALE_SEGMENT_FIELDS = new Set([ID_SEEK_HEAD, ID_CUES, ID_CRC32]);
 
+/** Reconstruct the source extent of an already filtered Cluster. The relay
+ * knows the original window length, but only the decoder has the original
+ * 5–12 byte Cluster header. Never infer its width from the replacement. */
+export class WindowCoverage {
+  #remaining;
+  #sparse;
+  #started = false;
+  #gapBytes = 0;
+  #gap = 0;
+
+  /** @param {number} sourceLength @param {boolean} sparse */
+  constructor(sourceLength, sparse) {
+    if (!Number.isSafeInteger(sourceLength) || sourceLength < 5 || sourceLength > 128 * 1024 * 1024) {
+      throw Error('Invalid Cluster length.');
+    }
+    this.#remaining = sourceLength;
+    this.#sparse = sparse;
+  }
+
+  /** Count only direct children. A retained BlockGroup includes its own
+   * metadata and nested Voids in its declared size.
+   * @param {number} id @param {number} start @param {number} length @param {number} end */
+  element(id, start, length, end) {
+    if (!this.#started) {
+      if (id !== ID_CLUSTER || end !== Infinity) throw Error('Expected an unknown-size Cluster.');
+      this.#started = true;
+      return;
+    }
+    if (TOP_LEVEL_4BYTE_IDS.has(id) || id === ID_CLUSTER_PREV_SIZE || id === ID_CLUSTER_POSITION || id === ID_CRC32) {
+      throw Error('Unexpected element in filtered Cluster.');
+    }
+    if (id === ID_VOID) {
+      if (!this.#sparse || length !== 2 || end !== start + 6) throw Error('Invalid sparse Cluster gap.');
+      this.#gapBytes = 4;
+      this.#gap = 0;
+    } else this.#advance(end - start);
+  }
+
+  /** @param {number} length */
+  #advance(length) {
+    this.#remaining -= length;
+    if (this.#remaining < 5) throw Error('Filtered Cluster exceeded its source window.');
+  }
+
+  /** @param {Uint8Array} bytes @param {number} offset @param {number} end */
+  payload(bytes, offset, end) {
+    if (!this.#gapBytes) return;
+    while (offset < end) {
+      this.#gap = this.#gap * 256 + bytes[offset++];
+      this.#gapBytes--;
+      if (!this.#gapBytes) {
+        if (this.#gap < 2) throw Error('Invalid sparse Cluster gap.');
+        this.#advance(this.#gap);
+      }
+    }
+  }
+
+  finish() {
+    if (!this.#started || this.#gapBytes || this.#sparse && this.#remaining > 12) {
+      throw Error('Incomplete filtered Cluster window.');
+    }
+  }
+}
+
 export class SegmentBounds {
   end = Infinity;
 

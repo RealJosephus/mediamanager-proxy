@@ -4,7 +4,7 @@ import {
   ID_SEGMENT, ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
   ID_CLUSTER_PREV_SIZE, ID_BLOCK_GROUP, ID_BLOCK, ID_BLOCK_VIRTUAL, ID_ENCRYPTED_BLOCK,
   ID_CRC32, ID_VOID, CLUSTER_CHILDREN, segmentHeader, clusterHeader, TOP_LEVEL_4BYTE_IDS,
-  BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, STALE_SEGMENT_FIELDS,
+  BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, WindowCoverage, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
 import { checkedTrackSet } from './track-selection.mjs';
 import { transformMediaBody } from './media-range.mjs';
@@ -27,6 +27,8 @@ export class MatroskaClusterStripper {
   #scratchLen = 0;
   #position = 0;
   #segment = new SegmentBounds();
+  /** @type {WindowCoverage | undefined} */
+  #coverage;
   #payloadEnd = 0;
   /** @type {boolean | Prefix} */
   #destination = false;
@@ -61,6 +63,19 @@ export class MatroskaClusterStripper {
     this.#keepTracks = checkedTrackSet(keepTracks);
   }
 
+  /** Verify a relay without rewriting the received bytes or buffering frames.
+   * @param {{keepTracks: Iterable<number>, windowLength: number, preserveOffsets?: boolean}} options */
+  static verifyWindow(options) {
+    const parser = new MatroskaClusterStripper(options.keepTracks);
+    parser.#coverage = new WindowCoverage(options.windowLength, !!options.preserveOffsets);
+    const discard = () => {};
+    return {
+      /** @param {Uint8Array} bytes */
+      push(bytes) { parser.push(bytes, discard); },
+      finish() { parser.finish(); },
+    };
+  }
+
   finish() {
     if (this.#segment.end !== Infinity && this.#position < this.#segment.end) throw Error('Incomplete Matroska Segment.');
     if (this.#scratchLen || this.#payloadEnd > this.#position || this.#groupEnd
@@ -69,6 +84,7 @@ export class MatroskaClusterStripper {
       throw Error('Incomplete Matroska Cluster.');
     }
     if (this.#clusterEnd === Infinity) this.#closeCluster();
+    this.#coverage?.finish();
   }
 
   stats() {
@@ -130,6 +146,7 @@ export class MatroskaClusterStripper {
     while (offset < chunk.length) {
       if (this.#position < this.#payloadEnd) {
         const take = Math.min(chunk.length - offset, this.#payloadEnd - this.#position);
+        this.#coverage?.payload(chunk, offset, offset + take);
         if (this.#lace) {
           if (this.#lace.read(chunk, offset, offset + take)) this.#lace = undefined;
           else if (this.#position + take === this.#payloadEnd) throw Error('Incomplete Cluster lace.');
@@ -163,6 +180,7 @@ export class MatroskaClusterStripper {
         this.#scratchLen = 0;
         const start = this.#position;
         this.#position += length;
+        if (!this.#groupEnd) this.#coverage?.element(id, start, length, end);
         if (this.#windowLength === undefined) this.#segment.accept(id, start, this.#position, end);
         if (!this.#groupEnd && this.#clusterEnd === Infinity && TOP_LEVEL_4BYTE_IDS.has(id)) this.#closeCluster();
         // Never forward an unclassified frame as metadata of a retained track.
@@ -180,7 +198,7 @@ export class MatroskaClusterStripper {
           else if (id === ID_CLUSTER) {
             this.#clusterEnd = end;
             this.#clusterHeaderBytes = length;
-            if (this.#windowLength !== undefined) openCluster();
+            if (this.#windowLength !== undefined || this.#coverage) openCluster();
           } else {
             if (!Number.isSafeInteger(end)) throw Error('Invalid Segment child size.');
             this.#destination = !STALE_SEGMENT_FIELDS.has(id);
@@ -201,6 +219,7 @@ export class MatroskaClusterStripper {
               const mode = (header[length - 1] >> 1) & 3;
               if (mode) this.#lace = new BlockLace(mode, end - this.#position);
               const keep = this.#keepTracks.has(track);
+              if (!keep && this.#coverage) throw Error('Unexpected track in filtered Cluster.');
               if (this.#groupEnd && this.#groupKeep !== undefined) throw Error('Duplicate Block in Cluster group.');
               if (keep) {
                 this.#retainedBlocks++;
