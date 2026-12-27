@@ -114,7 +114,9 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
           const slice = sourceBytes.subarray(start, end + 1);
           res.statusCode = 206;
           res.setHeader('Content-Range', `bytes ${start}-${end}/${sourceBytes.byteLength}`);
-          res.setHeader('Content-Length', String(slice.byteLength));
+          // A storage origin can use a fixed-width decimal field. Window
+          // readers expect the canonical byte count even across routes.
+          res.setHeader('Content-Length', String(slice.byteLength).padStart(req.url?.startsWith('/api/') ? 10 : 1, '0'));
           res.end(req.method === 'HEAD' ? undefined : slice);
           return;
         }
@@ -281,6 +283,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         const edgeWindow = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
         assert.equal(edgeWindow.status, 200);
         assert.equal(edgeWindow.headers.get('X-Stream-Strip-Mode'), 'client-proxy');
+        assert.equal(edgeWindow.headers.get('X-Stream-Raw-Bytes'), String(end - start));
         assert.deepEqual(new Uint8Array(await edgeWindow.arrayBuffer()), part);
         window.searchParams.set('layout', 'sparse');
         delegated.searchParams.set('layout', 'sparse');
@@ -289,6 +292,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         const workerSparse = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
         for (const response of [sparse, workerSparse]) {
           assert.equal(response.status, 200);
+          assert.equal(response.headers.get('X-Stream-Raw-Bytes'), String(end - start));
           assert.equal(response.headers.get('X-Stream-Window-Layout'), 'sparse');
           assert.match(response.headers.get('Access-Control-Expose-Headers') ?? '', /X-Stream-Window-Layout/i);
         }

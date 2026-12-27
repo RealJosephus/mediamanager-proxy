@@ -338,6 +338,53 @@ test('a range cannot complete until the origin has ended cleanly', async () => {
   assert.deepEqual(new Uint8Array(await new Response(one).arrayBuffer()), Uint8Array.of(0));
 });
 
+test('raw and transformed responses publish the same exact byte count across padded and chunked origins', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  const cluster = makeCluster(0, [makeSimpleBlock(1, 0, 100, 0x11), makeSimpleBlock(2, 0, 234, 0x22)]);
+  const bounds = '0-' + (cluster.length - 1);
+  for (const method of ['GET', 'HEAD']) for (const mode of ['file', 'range', 'sequential', 'compact', 'sparse']) {
+    const indexed = mode === 'compact' || mode === 'sparse';
+    const partial = indexed || mode === 'range';
+    const strip = indexed || mode === 'sequential';
+    const query = indexed ? '&window=' + bounds + (mode === 'sparse' ? '&layout=sparse' : '') : mode === 'file' ? '&strip=0' : '';
+    const request = new Request(address + query, { method, headers: mode === 'range' ? { Range: 'bytes=' + bounds } : {} });
+    for (const length of ['000' + cluster.length, undefined, '0' + (cluster.length + 1), '1, 1', '1e3']) {
+      const result = await handle(request, {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(method === 'HEAD' ? null : cluster, {
+          status: partial ? 206 : 200,
+          headers: { ...(partial && { 'Content-Range': 'bytes ' + bounds + '/' + cluster.length }),
+            ...(length && { 'Content-Length': length }) },
+        }),
+      });
+      if (length === '1, 1' || length === '1e3' || partial && length && Number(length) !== cluster.length) {
+        assert.equal(result.status, 502);
+        continue;
+      }
+      assert.equal(result.status, mode === 'range' ? 206 : 200);
+      const expected = partial ? String(cluster.length) : length ? String(BigInt(length)) : null;
+      assert.equal(result.headers.get('X-Stream-Raw-Bytes'), strip ? expected : null);
+      assert.equal(result.headers.get('Content-Length'), strip ? null : expected);
+      if (method === 'HEAD') assert.equal(result.body, null);
+      else if (!partial && length && Number(length) !== cluster.length) await assert.rejects(result.arrayBuffer(), /Incomplete media range/);
+      else {
+        const bytes = strip ? relay.stripMatroskaClusterBuffer(cluster, [1], indexed ? { preserveOffsets: mode === 'sparse' } : undefined).output : cluster;
+        assert.deepEqual(new Uint8Array(await result.arrayBuffer()), bytes);
+      }
+    }
+  }
+  for (const length of ['0000', '0009007199254740993']) {
+    const response = await handle(new Request(address + '&strip=0', { method: BigInt(length) ? 'HEAD' : 'GET' }), {
+      PROXY_SIGNING_SECRET: secret, upstreamFetch: async () => new Response(null, { headers: { 'Content-Length': length } }),
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Content-Length'), BigInt(length).toString());
+  }
+});
+
 test('a complete Cluster cannot disguise a truncated or oversized full-file strip', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',

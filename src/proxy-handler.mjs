@@ -378,7 +378,6 @@ export function createProxyFetchHandler() {
     const stripMode = ticket.mode ?? 'redirect-proxy';
     outHeaders.set('Cache-Control', 'private, no-store');
     outHeaders.set('X-Stream-Strip-Mode', stripMode);
-    const upstreamContentLength = upstreamRes.headers.get('Content-Length');
     const contentRange = upstreamRes.headers.get('Content-Range');
     if (upstreamRes.status === 416 && !clientRange?.includes(',')) {
       // Upstream error documents can include private storage details. Keep only the verified length.
@@ -398,8 +397,10 @@ export function createProxyFetchHandler() {
       discardResponse(upstreamRes);
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }
-    if (upstreamContentLength !== null && !/^\d+$/u.test(upstreamContentLength)
-      || request.method !== 'HEAD' && !upstreamRes.body && upstreamContentLength !== '0') {
+    const lengthField = upstreamRes.headers.get('Content-Length');
+    const declared = lengthField !== null && /^\d+$/u.test(lengthField) ? BigInt(lengthField) : undefined;
+    if (lengthField !== null && declared === undefined
+      || request.method !== 'HEAD' && !upstreamRes.body && declared !== 0n) {
       discardResponse(upstreamRes);
       return new Response(null, { status: 502, headers: corsHeaders });
     }
@@ -437,14 +438,15 @@ export function createProxyFetchHandler() {
         ? effectiveKeepTracks
         : null;
 
+    // Both the player and the server compare the decimal byte count to
+    // the selected window, even if the origin padded or omitted its length.
+    const expected = rangeLength ?? declared;
     if (!keepTracks) {
-      if (rangeLength !== undefined) outHeaders.set('Content-Length', String(rangeLength));
-      else if (upstreamContentLength) outHeaders.set('Content-Length', upstreamContentLength);
+      if (expected !== undefined) outHeaders.set('Content-Length', String(expected));
       if (contentRange) outHeaders.set('Content-Range', contentRange);
       outHeaders.set('X-Stream-Stripped-Bytes', '0');
       if (request.method === 'HEAD') discardResponse(upstreamRes);
       const source = request.method === 'HEAD' ? null : upstreamRes.body;
-      const expected = rangeLength ?? (upstreamContentLength === null ? undefined : BigInt(upstreamContentLength));
       const body = source && expected !== undefined ? exactMediaBody(source, expected) : source;
       return new Response(body && mediaResponseBody(body, request.signal), {
         status: upstreamRes.status,
@@ -462,11 +464,7 @@ export function createProxyFetchHandler() {
     outHeaders.delete('Last-Modified');
     if (windowBounds && contentRange) outHeaders.set('X-Stream-Window-Range', contentRange);
     if (layout === 'sparse') outHeaders.set('X-Stream-Window-Layout', layout);
-    if (upstreamContentLength) {
-      outHeaders.set('X-Stream-Raw-Bytes', upstreamContentLength);
-    } else if (windowBounds) {
-      outHeaders.set('X-Stream-Raw-Bytes', String(windowBounds.end - windowBounds.start + 1));
-    }
+    if (expected !== undefined) outHeaders.set('X-Stream-Raw-Bytes', String(expected));
     outHeaders.set('X-Stream-Keep-Tracks', keepTracks.join(','));
     if (!outHeaders.has('Content-Type')) {
       outHeaders.set('Content-Type', 'video/x-matroska');
@@ -479,8 +477,7 @@ export function createProxyFetchHandler() {
     // The parser validates a window's exact extent. For an entire file, a
     // truncated response can still finish on a structurally valid Cluster.
     const raw = /** @type {ReadableStream<Uint8Array>} */ (upstreamRes.body);
-    const input = !windowBounds && upstreamContentLength !== null
-      ? exactMediaBody(raw, BigInt(upstreamContentLength)) : raw;
+    const input = !windowBounds && expected !== undefined ? exactMediaBody(raw, expected) : raw;
     const strippedBody = stripMatroskaBody(input, { keepTracks, preserveOffsets: layout === 'sparse',
       windowLength: windowBounds ? windowBounds.end - windowBounds.start + 1 : undefined });
     return new Response(mediaResponseBody(strippedBody, request.signal), {
