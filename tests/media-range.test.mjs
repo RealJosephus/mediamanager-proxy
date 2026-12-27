@@ -354,7 +354,7 @@ test('raw and transformed responses publish the same exact byte count across pad
     for (const length of ['000' + cluster.length, undefined, '0' + (cluster.length + 1), '1, 1', '1e3']) {
       const result = await handle(request, {
         PROXY_SIGNING_SECRET: secret,
-        upstreamFetch: async () => new Response(method === 'HEAD' ? null : cluster, {
+        upstreamFetch: async () => new Response(method === 'HEAD' ? null : cluster.slice(), {
           status: partial ? 206 : 200,
           headers: { ...(partial && { 'Content-Range': 'bytes ' + bounds + '/' + cluster.length }),
             ...(length && { 'Content-Length': length }) },
