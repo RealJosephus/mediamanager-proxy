@@ -34,8 +34,9 @@ export async function fetchForRequest(fetchImpl, url, init) {
 /** Release even a paused response on request abort. Keep only the downstream
  * reader's demand, without an extra prefetched media chunk.
  * @param {ReadableStream<Uint8Array>} body @param {AbortSignal} signal
- * @param {number} [readTimeout] Time allowed for a pending pull to receive data. */
-export function requestBody(body, signal, readTimeout = 0) {
+ * @param {number} [readTimeout] Time allowed for a pending pull to receive data.
+ * @param {AbortController} [transport] Owns the final origin request, independently of the caller. */
+export function requestBody(body, signal, readTimeout = 0, transport) {
   const reader = body.getReader();
   let closed = false;
   /** @type {ReturnType<typeof setTimeout> | undefined} */
@@ -48,11 +49,17 @@ export function requestBody(body, signal, readTimeout = 0) {
     closed = true;
     clearTimeout(deadline);
     signal.removeEventListener('abort', abort);
-    if (cancel) void reader.cancel(reason).catch(() => undefined);
+    if (cancel) {
+      transport?.abort(reason);
+      void reader.cancel(reason).catch(() => undefined);
+    }
     reader.releaseLock();
   }
   return new ReadableStream({
     start(controller) {
+      // A transform can emit a prefix and then reject the rest of the same
+      // origin chunk. Release the fetch even if the player pauses on the prefix.
+      if (transport) void reader.closed?.catch(reason => transport.abort(reason));
       abort = () => {
         finish(true, signal.reason);
         controller.error(signal.reason);
@@ -84,6 +91,7 @@ export function requestBody(body, signal, readTimeout = 0) {
       } catch (error) {
         if (closed) return;
         finish(false);
+        transport?.abort(error);
         controller.error(error);
       } finally { clearTimeout(deadline); }
     },
@@ -92,9 +100,10 @@ export function requestBody(body, signal, readTimeout = 0) {
 }
 
 /** Apply the same pull deadline on the edge and a server relaying the edge response.
- * @param {ReadableStream<Uint8Array>} body @param {AbortSignal} signal */
-export function mediaResponseBody(body, signal) {
-  return requestBody(body, signal, 15000);
+ * @param {ReadableStream<Uint8Array>} body @param {AbortSignal} signal
+ * @param {AbortController} [transport] */
+export function mediaResponseBody(body, signal, transport) {
+  return requestBody(body, signal, 15000, transport);
 }
 
 const transformHeaders = ['X-Stream-Raw-Bytes', 'X-Stream-Retained-Bytes', 'X-Stream-Stripped-Tracks',

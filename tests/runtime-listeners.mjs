@@ -43,19 +43,36 @@ const validator = '"origin-v1"';
 for (const { runtime, executable, args } of listeners) {
   test(runtime + ' streams the packaged listener with sealed headers, native ranges and cancellable Cluster windows',
     { timeout: 45_000 }, async t => {
-      const closed = new AbortController();
+      const abandoned = new Map(['/redirect', '/shifted', '/changed', '/cancel', '/stalled']
+        .map(path => /** @type {const} */ ([path, new AbortController()])));
       const finish = new Map(['/overflow', '/disconnect', '/chunked'].map(path => /** @type {const} */ ([path, new AbortController()])));
       let requests = 0;
       const source = createServer((request, response) => {
         requests++;
         const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? '');
+        const path = request.url ?? '';
+        const closed = abandoned.get(path), tail = finish.get(path);
         if (!range || request.headers.cookie !== 'session=test-only' || request.headers['if-range'] !== validator
-          || request.headers.referer !== 'https://drive.example/' || !['/media', '/cancel', ...finish.keys()].includes(request.url ?? '')) {
+          || request.headers.referer !== 'https://drive.example/' || path !== '/media' && !closed && !tail) {
           response.writeHead(400).end();
           return;
         }
         const start = Number(range[1]), end = Number(range[2]), bytes = media.subarray(start, end + 1);
-        const tail = finish.get(request.url ?? '');
+        // Keep these responses open indefinitely. Only the proxy can close
+        // their sockets, including the previous hop of a successful redirect.
+        if (closed) response.once('close', () => closed.abort());
+        if (path === '/redirect') {
+          response.writeHead(302, { Location: '/media' });
+          response.write('redirecting');
+          return;
+        }
+        if (path === '/shifted' || path === '/changed') {
+          const shift = path === '/shifted' ? 1 : 0;
+          response.writeHead(206, { 'Content-Range': 'bytes ' + (start + shift) + '-' + (end + shift) + '/' + media.length,
+            'Content-Type': 'video/x-matroska', ETag: path === '/changed' ? '"origin-v2"' : validator });
+          response.write(bytes.subarray(0, 128));
+          return;
+        }
         response.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + media.length,
           'Content-Type': 'video/x-matroska', ...(!tail && { 'Content-Length': bytes.length }), ETag: validator });
         if (request.method === 'HEAD') { response.end(); return; }
@@ -68,10 +85,9 @@ for (const { runtime, executable, args } of listeners) {
           response.write(bytes);
           return;
         }
-        if (request.url === '/cancel') {
+        if (closed) {
           // A streaming listener must deliver the first video block without
           // waiting for the rest and cancel this outstanding origin read.
-          response.once('close', () => closed.abort());
           response.write(bytes.subarray(0, 160 * 1024));
           return;
         }
@@ -168,17 +184,39 @@ for (const { runtime, executable, args } of listeners) {
         assert.equal(shell.stats.retainedBlocks, 0);
         assert.deepEqual(new Uint8Array(await previous.arrayBuffer()), shell.output);
       }
-      const controller = new AbortController();
-      const pending = await fetch(await sign('/cancel') + '&window=' + bounds + '&layout=sparse', {
-        headers, signal: AbortSignal.any([signal, controller.signal]),
-      });
-      assert.equal(pending.status, 200);
-      const reader = pending.body?.getReader();
-      assert.ok(reader && (await reader.read()).value?.length);
-      assert.equal(closed.signal.aborted, false, 'Origin must stay open while the consumer is reading');
-      const disconnected = once(closed.signal, 'abort', { signal });
-      controller.abort();
-      await disconnected;
-      assert.equal(requests, 7 + finish.size);
+      for (const [path, closed] of abandoned) {
+        const controller = new AbortController();
+        const raw = path === '/changed' || path === '/stalled';
+        const pending = await fetch(await sign(path) + (raw ? '' : '&window=' + bounds + '&layout=sparse'), {
+          headers: raw ? { ...headers, Range: 'bytes=' + bounds } : headers,
+          signal: AbortSignal.any([signal, controller.signal]),
+        });
+        if (path === '/redirect') {
+          assert.equal(pending.status, 200);
+          const expected = stripMatroskaClusterBuffer(cluster, [1, 3], { preserveOffsets: true }).output;
+          assert.deepEqual(new Uint8Array(await pending.arrayBuffer()), expected);
+        } else if (path === '/shifted' || path === '/changed') {
+          assert.equal(pending.status, 502);
+          await pending.arrayBuffer();
+        } else {
+          assert.equal(pending.status, raw ? 206 : 200);
+          const reader = pending.body?.getReader();
+          assert.ok(reader && (await reader.read()).value?.length);
+          assert.equal(closed.signal.aborted, false, 'Origin must stay open while the consumer is reading');
+          if (path === '/cancel') controller.abort();
+          else {
+            // Exercise the packaged listener's real fifteen-second read deadline.
+            await assert.rejects(async () => {
+              while (!(await reader.read()).done) { /* drain the delivered prefix */ }
+            }, /terminated|closed|reset|aborted/i);
+          }
+        }
+        if (!closed.signal.aborted) await once(closed.signal, 'abort', {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+        });
+        signal.throwIfAborted();
+      }
+      // Two native reads, four indexed windows and one successful redirect target.
+      assert.equal(requests, 7 + finish.size + abandoned.size);
     });
 }

@@ -68,6 +68,8 @@ Commit the Dockerfile, lock and license together. CI compares the license byte f
 
 The proxy allows ten seconds for media response headers across all redirects. A timeout before headers returns HTTP 504. After headers, each pending read has fifteen seconds to produce data or reach the end of the stream. A stalled read cancels the origin and fails the stream so the player can resume from the last delivered offset. Pauses between reads have no time limit.
 
+Each redirect ends the previous origin request before starting the next one. Cancelling a response body, rejecting an invalid range or failing a media read aborts the underlying fetch even if the player keeps its connection open. Cleanup of one request never blocks the next seek.
+
 Web and PWA decoder playback can strip unselected **embedded audio** from finite, indexed, multi-audio Matroska DirectPlay streams. Video, subtitle and other tracks remain available. Track changes acquire a fresh selection at the current playback position. Ordinary metadata reads use raw byte ranges. Only complete supported Clusters are compacted. The decoder reconstructs source byte offsets locally for seeking.
 
 Use the strong ETag from the first range as the If-Range validator. On origins with only a Last-Modified date, send the exact HTTP date. Each Cluster response carries the original file length in X-Stream-Window-Range and the available source validators in X-Stream-Source-ETag and X-Stream-Source-Last-Modified. Check those values before using any transformed bytes.

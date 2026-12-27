@@ -110,6 +110,7 @@ export declare function fetchForRequest(fetchImpl: typeof fetch, url: string | U
   init: RequestInit & { signal: AbortSignal }): Promise<Response>;
 /** Release an unconsumed response without waiting for remote cleanup. */
 export declare function discardResponse(response: Response): void;
-/** Cancel a paused body on abort and stop a pending pull after fifteen seconds without data. */
-export declare function mediaResponseBody(body: MediaByteSource, signal: AbortSignal): ReadableStream<Uint8Array>;
+/** Cancel a paused body on abort and stop a pending pull after fifteen seconds without data.
+ * Supply a dedicated origin request controller to also abort the transport on cancellation or failure. */
+export declare function mediaResponseBody(body: MediaByteSource, signal: AbortSignal, transport?: AbortController): ReadableStream<Uint8Array>;
 export declare function hasMediaTransform(headers: Headers): boolean;

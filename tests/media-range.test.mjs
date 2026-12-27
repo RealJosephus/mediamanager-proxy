@@ -115,6 +115,51 @@ test('a stream opening deadline spans redirects and discards a late storage resp
   assert.equal(reads, 2);
 });
 
+test('a redirect and a rejected range abort only their own origin requests', { timeout: 5000 }, async t => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  for (const result of ['shifted', 'changed', 'valid']) {
+    /** @type {AbortSignal[]} */
+    const origins = [];
+    let releases = 0;
+    const stalled = () => new ReadableStream({
+      cancel() { releases++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    const response = await handle(new Request(address, {
+      headers: { Range: 'bytes=1-3', 'If-Range': '"v1"' }, signal: t.signal,
+    }), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async (target, options) => {
+        assert.ok(options?.signal);
+        origins.push(options.signal);
+        if (origins.length === 1)
+          return new Response(stalled(), { status: 302, headers: { Location: '/final' } });
+        assert.equal(String(target), 'https://media.example/final');
+        assert.equal(origins[0].aborted, true);
+        assert.equal(origins[1].aborted, false);
+        return new Response(result === 'valid' ? 'abc' : stalled(), { status: 206, headers: {
+          'Content-Range': result === 'shifted' ? 'bytes 2-4/5' : 'bytes 1-3/5',
+          ETag: result === 'changed' ? '"v2"' : '"v1"',
+        } });
+      },
+    });
+    assert.equal(origins.length, 2);
+    if (result === 'valid') {
+      assert.equal(response.status, 206);
+      assert.equal(await response.text(), 'abc');
+      assert.equal(origins[1].aborted, false);
+      assert.equal(releases, 1);
+    } else {
+      assert.equal(response.status, 502);
+      assert.equal(origins[1].aborted, true);
+      assert.equal(releases, 2);
+    }
+    assert.equal(t.signal.aborted, false);
+  }
+});
+
 test('slow media stops only when the consumer is waiting, for raw and filtered responses', { timeout: 5000 }, async t => {
   const secret = 'range-abort-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
@@ -122,20 +167,59 @@ test('slow media stops only when the consumer is waiting, for raw and filtered r
   t.mock.timers.enable({ apis: ['setTimeout'] });
   for (const raw of [false, true]) {
     let releases = 0;
+    /** @type {AbortSignal[]} */
+    const origins = [];
     const response = await createProxyFetchHandler()(new Request(address + (raw ? '&strip=0' : '')), {
       PROXY_SIGNING_SECRET: secret,
-      upstreamFetch: async () => new Response(new ReadableStream({ cancel() { releases++; } })),
+      upstreamFetch: async (_target, options) => {
+        assert.ok(options?.signal);
+        origins.push(options.signal);
+        return new Response(new ReadableStream({ cancel() { releases++; return new Promise(() => {}); } }));
+      },
     });
     assert.equal(response.status, 200);
     t.mock.timers.tick(120000);
     assert.equal(releases, 0);
+    assert.equal(origins[0].aborted, false);
     const read = response.arrayBuffer();
     await new Promise(resolve => setImmediate(resolve));
     t.mock.timers.tick(15000);
     await assert.rejects(read, { name: 'TimeoutError' });
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(releases, 1);
+    assert.equal(origins[0].reason.name, 'TimeoutError');
   }
+});
+
+test('invalid Cluster data after a delivered prefix aborts fetch even if the decoder pauses', { timeout: 5000 }, async t => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const storage = new ReadableStream({
+    pull(controller) {
+      // The Cluster header and two timestamps arrive in a single origin chunk.
+      controller.enqueue(Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x86, 0xe7, 0x81, 0, 0xe7, 0x81, 1));
+    },
+    cancel() { return new Promise(() => {}); },
+  }, { highWaterMark: 0 });
+  /** @type {AbortSignal[]} */
+  const origins = [];
+  const response = await createProxyFetchHandler()(new Request(address + '&window=0-10', { signal: t.signal }), {
+    PROXY_SIGNING_SECRET: secret,
+    upstreamFetch: async (_target, options) => {
+      assert.ok(options?.signal);
+      origins.push(options.signal);
+      return new Response(storage, { status: 206, headers: { 'Content-Range': 'bytes 0-10/20' } });
+    },
+  });
+  assert.equal(response.status, 200);
+  const reader = response.body?.getReader();
+  assert.ok(reader && (await reader.read()).value?.length);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(storage.locked, false);
+  assert.match(origins[0].reason.message, /timestamp/);
+  assert.equal(t.signal.aborted, false);
+  await assert.rejects(reader.read(), /timestamp/);
 });
 
 test('a paused request neither pulls ahead nor waits on a stuck storage cancellation', { timeout: 5000 }, async () => {
@@ -175,6 +259,8 @@ test('raw byte counts and Matroska filtering never pull storage ahead of the dec
     else if (layout !== 'whole') url.searchParams.set('window', '0-14');
     if (layout === 'sparse') url.searchParams.set('layout', 'sparse');
     let pulls = 0, releases = 0;
+    /** @type {AbortSignal[]} */
+    const origins = [];
     const storage = new ReadableStream({
       pull(controller) {
         if (++pulls === 1) controller.enqueue(cluster);
@@ -182,11 +268,16 @@ test('raw byte counts and Matroska filtering never pull storage ahead of the dec
       },
       cancel() { releases++; return new Promise(() => {}); },
     }, { highWaterMark: 0 });
-    const response = await handle(new Request(url, { headers }), {
+    const request = new Request(url, { headers });
+    const response = await handle(request, {
       PROXY_SIGNING_SECRET: secret,
-      upstreamFetch: async () => new Response(storage, { status: layout === 'whole' ? 200 : 206, headers: {
-        'Content-Length': '15', ...(layout === 'whole' ? {} : { 'Content-Range': 'bytes 0-14/15' }),
-      } }),
+      upstreamFetch: async (_target, options) => {
+        assert.ok(options?.signal);
+        origins.push(options.signal);
+        return new Response(storage, { status: layout === 'whole' ? 200 : 206, headers: {
+          'Content-Length': '15', ...(layout === 'whole' ? {} : { 'Content-Range': 'bytes 0-14/15' }),
+        } });
+      },
     });
     assert.equal(response.status, layout === 'raw' ? 206 : 200);
     assert.ok(response.body);
@@ -197,7 +288,11 @@ test('raw byte counts and Matroska filtering never pull storage ahead of the dec
     assert.ok(value?.byteLength);
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(pulls, 1, layout);
-    await reader.cancel(new Error('seek'));
+    const seek = new Error('seek');
+    assert.equal(origins[0].aborted, false, layout);
+    await reader.cancel(seek);
+    assert.equal(origins[0].reason, seek, layout);
+    assert.equal(request.signal.aborted, false);
     assert.equal(releases, 1, layout);
     assert.equal(storage.locked, false);
   }
