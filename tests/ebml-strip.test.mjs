@@ -7,6 +7,7 @@ import {
   MatroskaClusterStripper,
   concatUint8Arrays,
   createMatroskaStripStream,
+  stripMatroskaBody,
   stripMatroskaClusterBuffer,
 } from '../src/index.mjs';
 
@@ -136,6 +137,21 @@ test('one source chunk emits one view per contiguous run without bridging remove
     assert.deepEqual(getStats(), parser.stats());
     const total = getStats().retainedBytes;
     assert.deepEqual(concatUint8Arrays(parts, total), concatUint8Arrays(expected, total));
+    const body = stripMatroskaBody(new ReadableStream({
+      start(controller) { controller.enqueue(input); controller.close(); },
+    }), { keepTracks: [1], windowLength: bytes.length, preserveOffsets: sparse });
+    const pulled = body.getReader();
+    for (const part of parts) {
+      const { value } = await pulled.read();
+      assert.deepEqual(value, part);
+      if (part.buffer === storage.buffer) {
+        assert.equal(value.buffer, storage.buffer);
+        assert.equal(value.byteOffset, part.byteOffset);
+      }
+    }
+    assert.equal((await pulled.read()).done, true);
+    const buffered = stripMatroskaClusterBuffer(input, [1], { preserveOffsets: sparse });
+    assert.deepEqual(buffered.output, concatUint8Arrays(expected, total));
   }
 });
 

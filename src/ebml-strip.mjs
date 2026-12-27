@@ -4,7 +4,7 @@ import {
   ID_SEGMENT, ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
   ID_CLUSTER_PREV_SIZE, ID_BLOCK_GROUP, ID_BLOCK, ID_BLOCK_VIRTUAL, ID_ENCRYPTED_BLOCK,
   ID_CRC32, ID_VOID, CLUSTER_CHILDREN, segmentHeader, clusterHeader, TOP_LEVEL_4BYTE_IDS,
-  BlockLace, readElementHeader, Prefix, concatUint8Arrays, SegmentBounds, STALE_SEGMENT_FIELDS,
+  BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
 import { checkedTrackSet } from './track-selection.mjs';
 import { transformMediaBody } from './media-range.mjs';
@@ -252,22 +252,9 @@ function stripOperations(options) {
     getStats: () => stripper.stats(),
     /** @param {Uint8Array} chunk @param {{ enqueue(bytes: Uint8Array): void }} controller */
     transform(chunk, controller) {
-      // Emit one view per contiguous source span. Flush before generated
-      // headers, gap markers and the end of this input, even during a frame.
-      let start = 0, end = 0;
-      const flush = () => { if (end > start) controller.enqueue(chunk.subarray(start, end)); };
-      stripper.push(chunk, slice => {
-        const offset = slice.byteOffset - chunk.byteOffset;
-        if (slice.buffer !== chunk.buffer) {
-          flush();
-          start = end = 0;
-          controller.enqueue(slice);
-          return;
-        }
-        if (offset !== end) { flush(); start = offset; }
-        end = offset + slice.byteLength;
-      });
-      flush();
+      const spans = sourceSpans(chunk, slice => controller.enqueue(slice));
+      stripper.push(chunk, spans.append);
+      spans.flush();
     },
     flush() {
       stripper.finish();
@@ -302,7 +289,9 @@ export function stripMatroskaClusterBuffer(input, keepTracks, options) {
   /** @type {Uint8Array[]} */
   const slices = [];
   let total = 0;
-  stripper.push(input, slice => { slices.push(slice); total += slice.byteLength; });
+  const spans = sourceSpans(input, slice => { slices.push(slice); total += slice.byteLength; });
+  stripper.push(input, spans.append);
+  spans.flush();
   stripper.finish();
   return { output: slices.length === 1 ? slices[0] : concatUint8Arrays(slices, total), stats: stripper.stats() };
 }

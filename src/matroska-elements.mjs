@@ -148,6 +148,30 @@ export function readElementHeader(bytes, at, position, inGroup, inCluster) {
   return { id: id.id, end, length, track };
 }
 
+/** Emit one view per contiguous span of a source chunk. Generated headers,
+ * offsets and partial headers from scratch storage separate those spans.
+ * @param {Uint8Array} chunk
+ * @param {(slice: Uint8Array) => void} emit */
+export function sourceSpans(chunk, emit) {
+  let start = 0, end = 0;
+  const flush = () => { if (end > start) emit(chunk.subarray(start, end)); };
+  return {
+    /** @param {Uint8Array} slice */
+    append(slice) {
+      if (slice.buffer !== chunk.buffer) {
+        flush();
+        start = end = 0;
+        emit(slice);
+        return;
+      }
+      const offset = slice.byteOffset - chunk.byteOffset;
+      if (offset !== end) { flush(); start = offset; }
+      end = offset + slice.byteLength;
+    },
+    flush,
+  };
+}
+
 /**
  * @param {readonly Uint8Array[]} parts
  * @param {number} totalLength
