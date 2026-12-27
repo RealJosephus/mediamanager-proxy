@@ -153,7 +153,7 @@ export class MatroskaClusterStripper {
             this.#scratch.set(chunk.subarray(offset));
             this.#scratchLen = chunk.length - offset;
           }
-          return;
+          break;
         }
         const { id, length, track } = field;
         let { end } = field;
@@ -240,6 +240,8 @@ export class MatroskaClusterStripper {
         this.#closeCluster();
       }
     }
+    this.#clusterPrefix.persist();
+    this.#groupPrefix.persist();
   }
 }
 
@@ -277,23 +279,20 @@ export function stripMatroskaBody(body, options) {
   return transformMediaBody(body, stripOperations(options));
 }
 
-/**
- * Supplying either layout selects a single indexed Cluster. With no layout,
- * the input is a continuous stream that can contain multiple Clusters.
+/** Supplying either layout selects a single indexed Cluster.
  * @param {Uint8Array} input
  * @param {Iterable<number>} keepTracks
  * @param {{ preserveOffsets?: boolean }} [options]
- * @returns {{ output: Uint8Array, stats: MatroskaStripStats }}
- */
+ * @returns {{ output: Uint8Array, stats: MatroskaStripStats }} */
 export function stripMatroskaClusterBuffer(input, keepTracks, options) {
   const length = options?.preserveOffsets === undefined ? undefined : input.byteLength;
   const stripper = new MatroskaClusterStripper(keepTracks, length, options?.preserveOffsets);
   /** @type {Uint8Array[]} */
   const slices = [];
-  let total = 0;
-  const spans = sourceSpans(input, slice => { slices.push(slice); total += slice.byteLength; });
+  const spans = sourceSpans(input, slice => slices.push(slice));
   stripper.push(input, spans.append);
   spans.flush();
   stripper.finish();
-  return { output: slices.length === 1 ? slices[0] : concatUint8Arrays(slices, total), stats: stripper.stats() };
+  const stats = stripper.stats();
+  return { output: slices.length === 1 ? slices[0] : concatUint8Arrays(slices, stats.retainedBytes), stats };
 }

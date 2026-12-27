@@ -156,6 +156,75 @@ test('one source chunk emits one view per contiguous run without bridging remove
   }
 });
 
+test('contiguous BlockGroups and their leading metadata share one source view until a track is removed', async () => {
+  const first = makeSubtitleBlockGroup(1, 1500, 'First');
+  const second = makeSubtitleBlockGroup(1, 1600, 'Second');
+  const removed = makeSubtitleBlockGroup(2, 1700, 'Other track');
+  const video = makeSimpleBlock(3, 0, 32, 0x11);
+  const cluster = makeCluster(0, [first, second, video, removed, video, first, second]);
+  const input = new Uint8Array(cluster.length + 43).subarray(21, 21 + cluster.length);
+  input.set(cluster);
+  const before = Uint8Array.of(0xe7, 0x82, 0, 0, ...first, ...second, ...video);
+  const after = Uint8Array.of(...video, ...first, ...second);
+  for (const options of [{}, { windowLength: input.length, preserveOffsets: false }, { windowLength: input.length, preserveOffsets: true }]) {
+    const body = stripMatroskaBody(new ReadableStream({
+      start(controller) { controller.enqueue(input); controller.close(); },
+    }), { ...options, keepTracks: [1, 3] });
+    const reader = body.getReader();
+    assert.equal((await reader.read()).value?.length, 12);
+    const left = (await reader.read()).value;
+    assert.ok(left);
+    assert.equal(left.buffer, input.buffer);
+    assert.deepEqual(left, before);
+    if (options.preserveOffsets) assert.deepEqual((await reader.read()).value, Uint8Array.of(0xec, 0x84, 0, 0, 0, removed.length));
+    const right = (await reader.read()).value;
+    assert.ok(right);
+    assert.equal(right.buffer, input.buffer);
+    assert.equal(right.byteOffset, left.byteOffset + left.length + removed.length);
+    assert.deepEqual(right, after);
+    assert.equal((await reader.read()).done, true);
+  }
+});
+
+test('unclassified metadata stays valid after a split input buffer is transferred', () => {
+  const subtitle = makeSubtitleBlockGroup(1, 1500, 'Retained');
+  const dropped = makeSubtitleBlockGroup(2, 45, 'Dropped');
+  const cluster = makeCluster(731, [dropped, subtitle]);
+  for (const sparse of [undefined, false, true]) {
+    const expected = stripMatroskaClusterBuffer(cluster, [1], { preserveOffsets: sparse });
+    for (let split = 1; split < cluster.length; split++) {
+      const parser = new MatroskaClusterStripper([1], sparse === undefined ? undefined : cluster.length, sparse);
+      /** @type {Uint8Array[]} */
+      const output = [];
+      const first = cluster.slice(0, split);
+      parser.push(first, bytes => output.push(bytes.slice()));
+      structuredClone(first, { transfer: [first.buffer] });
+      parser.push(cluster.subarray(split), bytes => output.push(bytes));
+      parser.finish();
+      assert.deepEqual(parser.stats(), expected.stats);
+      assert.deepEqual(concatUint8Arrays(output, parser.stats().retainedBytes), expected.output);
+    }
+  }
+});
+
+test('the 64 KiB metadata limit holds for contiguous and split BlockGroup prefixes before track selection', async () => {
+  for (const track of [1, 2]) {
+    const block = makeElement([0xa1], Uint8Array.of(0x80 | track, 0, 0, 0, 0x41));
+    for (const extra of [0, 1]) {
+      // The group and nested Void have four header bytes each.
+      const prefix = makeElement([0xec], new Uint8Array(65536 - 8 + extra));
+      const group = makeElement([0xa0], concatUint8Arrays([prefix, block], prefix.length + block.length));
+      assert.equal(group.length - block.length, 65536 + extra);
+      const bytes = makeCluster(0, [group]);
+      for (const step of [8192, bytes.length]) {
+        const result = windowResponse(bytes, step, false);
+        if (extra) await assert.rejects(result, /probe budget/);
+        else assert.equal((await result).length, 16 + (track === 1 ? group.length : 0));
+      }
+    }
+  }
+});
+
 test('single 4 MiB Blu-ray Cluster window strips redundant lossless tracks in < 2 ms CPU time', () => {
   const windowBuf = bluRayWindow();
   assert.ok(windowBuf.byteLength > 4 * 1024 * 1024);

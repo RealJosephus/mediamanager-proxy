@@ -191,26 +191,48 @@ export function concatUint8Arrays(parts, totalLength) {
 // chunks in memory. An undecidable window must fall back to the original file.
 const prefixLimit = 64 * 1024;
 export class Prefix {
-  #bytes = new Uint8Array(0);
+  /** @type {Uint8Array | undefined} */
+  #first;
+  /** @type {Uint8Array | undefined} */
+  #owned;
   length = 0;
+
+  #view() {
+    if (this.#first) return new Uint8Array(this.#first.buffer, this.#first.byteOffset, this.length);
+    return this.#owned?.subarray(0, this.length) ?? new Uint8Array(0);
+  }
+
+  /** @param {number} capacity */
+  #reserve(capacity) {
+    if (this.#owned && this.#owned.length >= capacity) return this.#owned;
+    const bytes = new Uint8Array(Math.min(prefixLimit, Math.max(capacity, 64, 2 * this.length)));
+    bytes.set(this.#view());
+    this.#first = undefined;
+    return this.#owned = bytes;
+  }
+
   /** @param {Uint8Array} part */
   append(part) {
     const end = this.length + part.length;
     if (end > prefixLimit) throw Error('Matroska Cluster metadata exceeds the track probe budget.');
-    if (end > this.#bytes.length) {
-      const next = new Uint8Array(Math.min(prefixLimit, Math.max(end, 64, 2 * this.#bytes.length)));
-      next.set(this.#bytes);
-      this.#bytes = next;
+    // Keep an uninterrupted run in this push as a single view. A discarded
+    // field between retained fields (or a split header) breaks the run.
+    if (!this.length) this.#first = part;
+    else if (!this.#first || this.#first.buffer !== part.buffer || this.#first.byteOffset + this.length !== part.byteOffset) {
+      this.#reserve(end).set(part, this.length);
     }
-    this.#bytes.set(part, this.length);
     this.length = end;
   }
+
+  // Never hold a storage chunk while waiting for the next track header.
+  persist() { if (this.#first) this.#reserve(this.length); }
+
   take() {
-    const bytes = this.#bytes.subarray(0, this.length);
+    const bytes = this.#view();
     this.clear();
     return bytes;
   }
-  clear() { this.length = 0; this.#bytes = new Uint8Array(0); }
+  clear() { this.length = 0; this.#first = this.#owned = undefined; }
 }
 
 // RFC 9559 section 10.3. Only the lace header needs inspection. In particular,
