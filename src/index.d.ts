@@ -17,12 +17,14 @@ export declare class MatroskaClusterStripper {
 
 export declare function vintWidth(firstByte: number): number;
 export declare function concatUint8Arrays(parts: readonly Uint8Array[], totalLength: number): Uint8Array;
-export declare function createMatroskaStripStream(options: {
+export interface MatroskaStripOptions {
   keepTracks: Iterable<number>;
   windowLength?: number;
   preserveOffsets?: boolean;
   onStats?: (stats: MatroskaStripStats) => void;
-}): {
+}
+export declare function stripMatroskaBody(body: ReadableStream<Uint8Array>, options: MatroskaStripOptions): ReadableStream<Uint8Array>;
+export declare function createMatroskaStripStream(options: MatroskaStripOptions): {
   stream: TransformStream<Uint8Array, Uint8Array>;
   getStats: () => MatroskaStripStats;
 };

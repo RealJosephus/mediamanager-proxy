@@ -212,6 +212,56 @@ export function mediaRangeLength(requested, validator, headers, { exact, require
   return length;
 }
 
+/** A pipeThrough writer can ask for more origin bytes before the client
+ * requests any output. Drive synchronous transforms from a downstream pull
+ * and read through dropped chunks only until that pull produces data.
+ * @param {ReadableStream<Uint8Array>} body
+ * @param {{transform(chunk: Uint8Array, output: {enqueue(bytes: Uint8Array): void}): void,
+ *   flush(output: {enqueue(bytes: Uint8Array): void}): void}} transform
+ * @returns {ReadableStream<Uint8Array>} */
+export function transformMediaBody(body, transform) {
+  const reader = body.getReader();
+  let closed = false;
+  /** @param {boolean} cancel @param {unknown} [reason] */
+  function finish(cancel, reason) {
+    if (closed) return;
+    closed = true;
+    if (cancel) void reader.cancel(reason).catch(() => undefined);
+    reader.releaseLock();
+  }
+  return new ReadableStream({
+    async pull(controller) {
+      let produced = false;
+      const output = {
+        /** @param {Uint8Array} bytes */
+        enqueue(bytes) {
+          if (!bytes.byteLength) return;
+          produced = true;
+          controller.enqueue(bytes);
+        },
+      };
+      try {
+        while (!produced && !closed) {
+          const next = await reader.read();
+          if (closed) return;
+          if (next.done) {
+            transform.flush(output);
+            finish(false);
+            controller.close();
+            return;
+          }
+          if (next.value.byteLength) transform.transform(next.value, output);
+        }
+      } catch (reason) {
+        if (closed) return;
+        finish(true, reason);
+        controller.error(reason);
+      }
+    },
+    cancel(reason) { finish(true, reason); },
+  }, { highWaterMark: 0 });
+}
+
 /**
  * Keep chunked transfers bounded to the verified span, with backpressure.
  * @param {ReadableStream<Uint8Array>} body
@@ -221,7 +271,7 @@ export function exactMediaBody(body, length) {
   let remaining = length;
   /** @type {number | undefined} */
   let last;
-  return body.pipeThrough(new TransformStream({
+  return transformMediaBody(body, {
     transform(chunk, controller) {
       if (!chunk.byteLength) return;
       remaining -= BigInt(chunk.byteLength);
@@ -236,5 +286,5 @@ export function exactMediaBody(body, length) {
       if (remaining) throw Error('Incomplete media range');
       if (last !== undefined) controller.enqueue(Uint8Array.of(last));
     },
-  }));
+  });
 }

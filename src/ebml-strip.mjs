@@ -7,6 +7,7 @@ import {
   BlockLace, readElementHeader, Prefix, concatUint8Arrays, SegmentBounds, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
 import { checkedTrackSet } from './track-selection.mjs';
+import { transformMediaBody } from './media-range.mjs';
 export { concatUint8Arrays };
 export { vintWidth } from './matroska-elements.mjs';
 
@@ -242,17 +243,14 @@ export class MatroskaClusterStripper {
   }
 }
 
-/**
- * Create a WinterCG TransformStream that rewrites Matroska Clusters to EBML unknown length
- * and zero-copy strips unselected SimpleBlock / BlockGroup payloads on the fly.
- *
- * @param {{ keepTracks: Iterable<number>, windowLength?: number, preserveOffsets?: boolean, onStats?: (stats: MatroskaStripStats) => void }} options
- * @returns {{ stream: TransformStream<Uint8Array, Uint8Array>, getStats: () => MatroskaStripStats }}
- */
-export function createMatroskaStripStream(options) {
+/** @typedef {{ keepTracks: Iterable<number>, windowLength?: number, preserveOffsets?: boolean, onStats?: (stats: MatroskaStripStats) => void }} StripOptions */
+
+/** @param {StripOptions} options */
+function stripOperations(options) {
   const stripper = new MatroskaClusterStripper(options.keepTracks, options.windowLength, !!options.preserveOffsets);
-  /** @type {TransformStream<Uint8Array, Uint8Array>} */
-  const stream = new TransformStream({
+  return {
+    getStats: () => stripper.stats(),
+    /** @param {Uint8Array} chunk @param {{ enqueue(bytes: Uint8Array): void }} controller */
     transform(chunk, controller) {
       // Emit one view per contiguous source span. Flush before generated
       // headers, gap markers and the end of this input, even during a frame.
@@ -275,8 +273,21 @@ export function createMatroskaStripStream(options) {
       stripper.finish();
       options.onStats?.(stripper.stats());
     },
-  });
-  return { stream, getStats: () => stripper.stats() };
+  };
+}
+
+/** Create a WinterCG transform for callers that supply their own writer.
+ * @param {StripOptions} options
+ * @returns {{ stream: TransformStream<Uint8Array, Uint8Array>, getStats: () => MatroskaStripStats }} */
+export function createMatroskaStripStream(options) {
+  const operations = stripOperations(options);
+  return { stream: new TransformStream(operations), getStats: operations.getStats };
+}
+
+/** Strip a media response without reading ahead of the consumer.
+ * @param {ReadableStream<Uint8Array>} body @param {StripOptions} options */
+export function stripMatroskaBody(body, options) {
+  return transformMediaBody(body, stripOperations(options));
 }
 
 /**

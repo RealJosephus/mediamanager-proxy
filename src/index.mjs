@@ -4,6 +4,7 @@ export {
   MatroskaClusterStripper,
   concatUint8Arrays,
   createMatroskaStripStream,
+  stripMatroskaBody,
   stripMatroskaClusterBuffer,
   vintWidth,
 } from './ebml-strip.mjs';

@@ -2,7 +2,7 @@
 
 import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
   isByteRangeEnvelope, mediaModificationDate, mediaRangeLength, mediaResponseBody } from './media-range.mjs';
-import { createMatroskaStripStream } from './ebml-strip.mjs';
+import { stripMatroskaBody } from './ebml-strip.mjs';
 import { maxSelection, trackNumber } from './track-selection.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
@@ -476,14 +476,13 @@ export function createProxyFetchHandler() {
       return new Response(null, { status: 200, headers: outHeaders });
     }
 
-    const { stream } = createMatroskaStripStream({ keepTracks, preserveOffsets: layout === 'sparse',
-      windowLength: windowBounds ? windowBounds.end - windowBounds.start + 1 : undefined });
     // The parser validates a window's exact extent. For an entire file, a
     // truncated response can still finish on a structurally valid Cluster.
     const raw = /** @type {ReadableStream<Uint8Array>} */ (upstreamRes.body);
     const input = !windowBounds && upstreamContentLength !== null
       ? exactMediaBody(raw, BigInt(upstreamContentLength)) : raw;
-    const strippedBody = input.pipeThrough(stream);
+    const strippedBody = stripMatroskaBody(input, { keepTracks, preserveOffsets: layout === 'sparse',
+      windowLength: windowBounds ? windowBounds.end - windowBounds.start + 1 : undefined });
     return new Response(mediaResponseBody(strippedBody, request.signal), {
       status: 200,
       headers: outHeaders,

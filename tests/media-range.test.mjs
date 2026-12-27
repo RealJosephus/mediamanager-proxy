@@ -143,6 +143,48 @@ test('a paused request neither pulls ahead nor waits on a stuck storage cancella
   }
 });
 
+test('raw byte counts and Matroska filtering never pull storage ahead of the decoder', { timeout: 5000 }, async () => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  const cluster = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x8a, 0xe7, 0x81, 0,
+    0xa3, 0x85, 0x81, 0, 0, 0x80, 0xaa);
+  for (const layout of ['raw', 'compact', 'sparse', 'whole']) {
+    const url = new URL(address);
+    const headers = new Headers();
+    if (layout === 'raw') headers.set('Range', 'bytes=0-14');
+    else if (layout !== 'whole') url.searchParams.set('window', '0-14');
+    if (layout === 'sparse') url.searchParams.set('layout', 'sparse');
+    let pulls = 0, releases = 0;
+    const storage = new ReadableStream({
+      pull(controller) {
+        if (++pulls === 1) controller.enqueue(cluster);
+        else controller.close();
+      },
+      cancel() { releases++; return new Promise(() => {}); },
+    }, { highWaterMark: 0 });
+    const response = await handle(new Request(url, { headers }), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async () => new Response(storage, { status: layout === 'whole' ? 200 : 206, headers: {
+        'Content-Length': '15', ...(layout === 'whole' ? {} : { 'Content-Range': 'bytes 0-14/15' }),
+      } }),
+    });
+    assert.equal(response.status, layout === 'raw' ? 206 : 200);
+    assert.ok(response.body);
+    const reader = response.body.getReader();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pulls, 0, layout);
+    const { value } = await reader.read();
+    assert.ok(value?.byteLength);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(pulls, 1, layout);
+    await reader.cancel(new Error('seek'));
+    assert.equal(releases, 1, layout);
+    assert.equal(storage.locked, false);
+  }
+});
+
 test('abandoned raw and filtered responses release the upstream reader even when fetch ignores abort', { timeout: 5000 }, async () => {
   const secret = 'range-abort-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
