@@ -80,6 +80,8 @@ An upstream server must send the original file bytes. A raw relay can report `X-
 
 Every closed `window` covers one complete Cluster with a timestamp and an explicit track selection. Both layouts check element sizes and BlockGroup boundaries as bytes arrive, including the children of removed groups. A second Cluster, partial child, duplicate Block or more than 64 KiB of metadata before a group's Block fails the stream. Discard incomplete responses and read the original range.
 
+For in-memory reads, call `stripMatroskaClusterBuffer(bytes, tracks, { preserveOffsets: false })` for one compact window or pass `true` for one sparse window. Each retains the timestamp even if all blocks belong to other tracks. Omit the options for a sequential file, where empty Clusters are suppressed.
+
 For relative cue positions or an unknown-size Cluster, request `layout=sparse`. For an unknown size, end the range immediately before the next indexed Segment element or at the end of the Segment.
 
 The proxy responds with `X-Stream-Window-Layout: sparse`. Each top-level Void inside that Cluster has a four-byte unsigned big-endian payload giving the total original length of the omitted run, including its headers. Original top-level Voids and obsolete CRC and position elements participate in those runs. A reader restores the source Cluster header and expands the runs into virtual EBML Voids before seeking. Other elements, including nested Voids inside retained BlockGroups, keep their exact bytes. Reject any gap map that fails to cover the source Cluster exactly.

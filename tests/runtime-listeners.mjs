@@ -33,7 +33,9 @@ const cluster = makeCluster(417, [
   makeSubtitleBlockGroup(3, 10, 'subtitle'), makeSimpleBlock(1, 37, 256 * 1024, 42),
 ], { withCrcAndPrevSize: true });
 const leading = 513;
+const audioOnly = makeCluster(400, [makeSimpleBlock(2, 0, 128, 23)]);
 const media = new Uint8Array(leading + cluster.length + 127).fill(11);
+media.set(audioOnly, leading - audioOnly.length);
 media.set(cluster, leading);
 const bounds = leading + '-' + (leading + cluster.length - 1);
 const validator = '"origin-v1"';
@@ -158,6 +160,13 @@ for (const { runtime, executable, args } of listeners) {
         assert.equal(response.headers.get('X-Stream-Keep-Tracks'), '1,3');
         const expected = stripMatroskaClusterBuffer(cluster, [1, 3], { preserveOffsets: sparse }).output;
         assert.deepEqual(new Uint8Array(await response.arrayBuffer()), expected);
+        const previous = await fetch(url + '&window=' + (leading - audioOnly.length) + '-' + (leading - 1)
+          + (sparse ? '&layout=sparse' : ''), { headers, signal });
+        assert.equal(previous.status, 200);
+        const shell = stripMatroskaClusterBuffer(audioOnly, [1, 3], { preserveOffsets: sparse });
+        assert.equal(shell.stats.clustersEmitted, 1);
+        assert.equal(shell.stats.retainedBlocks, 0);
+        assert.deepEqual(new Uint8Array(await previous.arrayBuffer()), shell.output);
       }
       const controller = new AbortController();
       const pending = await fetch(await sign('/cancel') + '&window=' + bounds + '&layout=sparse', {
@@ -170,6 +179,6 @@ for (const { runtime, executable, args } of listeners) {
       const disconnected = once(closed.signal, 'abort', { signal });
       controller.abort();
       await disconnected;
-      assert.equal(requests, 5 + finish.size);
+      assert.equal(requests, 7 + finish.size);
     });
 }

@@ -278,14 +278,16 @@ export function stripMatroskaBody(body, options) {
 }
 
 /**
- * Synchronous helper for single-buffer Cluster window stripping and micro-benchmarks.
+ * Supplying either layout selects a single indexed Cluster. With no layout,
+ * the input is a continuous stream that can contain multiple Clusters.
  * @param {Uint8Array} input
  * @param {Iterable<number>} keepTracks
  * @param {{ preserveOffsets?: boolean }} [options]
  * @returns {{ output: Uint8Array, stats: MatroskaStripStats }}
  */
 export function stripMatroskaClusterBuffer(input, keepTracks, options) {
-  const stripper = new MatroskaClusterStripper(keepTracks, options?.preserveOffsets ? input.byteLength : undefined);
+  const length = options?.preserveOffsets === undefined ? undefined : input.byteLength;
+  const stripper = new MatroskaClusterStripper(keepTracks, length, options?.preserveOffsets);
   /** @type {Uint8Array[]} */
   const slices = [];
   let total = 0;

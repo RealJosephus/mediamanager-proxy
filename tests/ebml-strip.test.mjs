@@ -249,6 +249,29 @@ async function windowResponse(bytes, step, preserveOffsets) {
   return new Uint8Array(await new Response(source.pipeThrough(stream)).arrayBuffer());
 }
 
+test('indexed buffers keep a timestamp for audio-only Clusters omitted from sequential output', async () => {
+  const other = makeSimpleBlock(2, 0, 68, 0x22);
+  const bytes = makeCluster(417, [other]);
+  const shell = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 1, 255, 255, 255, 255, 255, 255, 255, 0xe7, 0x82, 1, 0xa1);
+  for (const sparse of [false, true]) {
+    const expected = sparse ? Uint8Array.of(...shell, 0xec, 0x84, 0, 0, 0, other.length) : shell;
+    const { output, stats } = stripMatroskaClusterBuffer(bytes, [1], { preserveOffsets: sparse });
+    assert.deepEqual(output, expected);
+    assert.equal(stats.clustersEmitted, 1);
+    assert.equal(stats.strippedBlocks, 1);
+    assert.equal(stats.retainedBytes, expected.length);
+    for (const step of [1, 7, bytes.length]) assert.deepEqual(await windowResponse(bytes, step, sparse), output);
+    const unknown = bytes.slice();
+    unknown[4] = 0xff;
+    if (sparse) assert.deepEqual(stripMatroskaClusterBuffer(unknown, [1], { preserveOffsets: true }).output, expected);
+    else assert.throws(() => stripMatroskaClusterBuffer(unknown, [1], { preserveOffsets: false }), /Cluster/);
+  }
+  const sequential = stripMatroskaClusterBuffer(bytes, [1]);
+  assert.equal(sequential.output.length, 0);
+  assert.equal(sequential.stats.clustersEmitted, 0);
+  assert.equal(sequential.stats.strippedBytes, bytes.length);
+});
+
 test('both layouts reject malformed or ambiguous Clusters even when the broken block is removed', async () => {
   const video = makeSimpleBlock(1, 0, 12, 0x11);
   const cluster = makeCluster(0, [video]);
@@ -270,8 +293,9 @@ test('both layouts reject malformed or ambiguous Clusters even when the broken b
       group(makeElement([0xa1], Uint8Array.of(0x82, 0))), group(Uint8Array.of(...block, 0x9b, 0x84, 0)),
       group(makeElement([0xec], new Uint8Array(12)))].map(child => makeCluster(0, [video, child])),
   ];
-  for (const bytes of invalid) for (const step of [1, bytes.length]) for (const sparse of [false, true]) {
-    await assert.rejects(windowResponse(bytes, step, sparse), /Cluster/);
+  for (const bytes of invalid) for (const sparse of [false, true]) {
+    assert.throws(() => stripMatroskaClusterBuffer(bytes, [1], { preserveOffsets: sparse }), /Cluster/);
+    for (const step of [1, bytes.length]) await assert.rejects(windowResponse(bytes, step, sparse), /Cluster/);
   }
   const unknown = cluster.slice();
   unknown[4] = 0xff;

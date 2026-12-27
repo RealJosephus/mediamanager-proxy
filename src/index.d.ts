@@ -37,6 +37,8 @@ export declare function createMatroskaStripStream(options: MatroskaStripOptions)
   stream: TransformStream<Uint8Array, Uint8Array>;
   getStats: () => MatroskaStripStats;
 };
+/** Supply preserveOffsets (false for compact, true for sparse) to verify a single
+ * indexed Cluster. Omit the layout for a sequential Matroska stream. */
 export declare function stripMatroskaClusterBuffer(
   input: Uint8Array,
   keepTracks: Iterable<number>,
