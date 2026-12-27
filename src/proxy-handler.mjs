@@ -443,9 +443,9 @@ export function createProxyFetchHandler() {
       if (contentRange) outHeaders.set('Content-Range', contentRange);
       outHeaders.set('X-Stream-Stripped-Bytes', '0');
       if (request.method === 'HEAD') discardResponse(upstreamRes);
-      let body = request.method === 'HEAD' ? null : upstreamRes.body;
-      if (body && rangeLength !== undefined) body = exactMediaBody(body, rangeLength);
-      else if (body && upstreamContentLength) body = exactMediaBody(body, BigInt(upstreamContentLength));
+      const source = request.method === 'HEAD' ? null : upstreamRes.body;
+      const expected = rangeLength ?? (upstreamContentLength === null ? undefined : BigInt(upstreamContentLength));
+      const body = source && expected !== undefined ? exactMediaBody(source, expected) : source;
       return new Response(body && mediaResponseBody(body, request.signal), {
         status: upstreamRes.status,
         headers: outHeaders,

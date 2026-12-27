@@ -143,6 +143,7 @@ test('one source chunk emits one view per contiguous run without bridging remove
     const pulled = body.getReader();
     for (const part of parts) {
       const { value } = await pulled.read();
+      assert.ok(value);
       assert.deepEqual(value, part);
       if (part.buffer === storage.buffer) {
         assert.equal(value.buffer, storage.buffer);
