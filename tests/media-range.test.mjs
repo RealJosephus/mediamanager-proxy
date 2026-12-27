@@ -1,9 +1,27 @@
 // @ts-check
 
 import assert from 'node:assert/strict';
+import { ReadableStream as NodeStream } from 'node:stream/web';
 import test from 'node:test';
+import * as relay from '@mediamanager/proxy';
+import { makeCluster, makeSimpleBlock } from './cluster-window.mjs';
 import { buildSignedProxyUrl, confirmsEndOfMedia, createProxyFetchHandler, discardResponse,
   exactMediaBody, fetchForRequest, mediaRangeLength, mediaResponseBody } from '../src/index.mjs';
+
+test('public byte readers consume Node storage iterators and return web streams', async t => {
+  const kept = makeSimpleBlock(1, 0, 512, 0x11);
+  const cluster = makeCluster(0, [kept, makeSimpleBlock(2, 0, 256, 0x22)]);
+  const expected = relay.stripMatroskaClusterBuffer(cluster, [1]);
+  const source = () => NodeStream.from([cluster.subarray(0, 7), cluster.subarray(7)]);
+  const raw = source(), bounded = source(), filtered = source();
+  const read = async (/** @type {ReadableStream<Uint8Array>} */ body) =>
+    new Uint8Array(await new Response(body).arrayBuffer());
+  assert.deepEqual(await read(relay.mediaResponseBody(raw, t.signal)), cluster);
+  assert.deepEqual(await read(relay.exactMediaBody(bounded, BigInt(cluster.length))), cluster);
+  const stripped = relay.stripMatroskaBody(filtered, { keepTracks: [1], windowLength: cluster.length });
+  assert.deepEqual(await read(relay.mediaResponseBody(stripped, t.signal)), expected.output);
+  assert.ok([raw, bounded, filtered, stripped].every(stream => !stream.locked));
+});
 
 test('a relay can abandon one open, reject a second response and consume a third independently', { timeout: 5000 }, async () => {
   /** @type {(response: Response) => void} */
