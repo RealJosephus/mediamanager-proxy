@@ -1,7 +1,7 @@
 // @ts-check
 
 import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
-  mediaModificationDate, mediaRangeLength, mediaResponseBody } from './media-range.mjs';
+  isByteRangeEnvelope, mediaModificationDate, mediaRangeLength, mediaResponseBody } from './media-range.mjs';
 import { createMatroskaStripStream } from './ebml-strip.mjs';
 import { maxSelection, trackNumber } from './track-selection.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
@@ -408,8 +408,8 @@ export function createProxyFetchHandler() {
       return new Response('Upstream media must use identity encoding.', { status: 502, headers: corsHeaders });
     }
     let rangeLength;
-    const multipart = clientRange?.includes(',') && !bounds &&
-      /^multipart\/byteranges\s*;/iu.test(upstreamRes.headers.get('Content-Type') ?? '');
+    const type = upstreamRes.headers.get('Content-Type');
+    const multipart = upstreamRes.status === 206 && !bounds && isByteRangeEnvelope(clientRange, type);
     // A 200 response may be a replacement after an If-Range mismatch. It
     // still has to identify one file before we relay its version headers.
     if ((upstreamRes.status === 200 || multipart) &&
@@ -424,8 +424,7 @@ export function createProxyFetchHandler() {
         discardResponse(upstreamRes);
         return new Response('Upstream did not serve the requested byte window.', { status: 502, headers: corsHeaders });
       }
-    } else if (upstreamRes.ok && (contentRange || upstreamRes.status !== 206
-      && /(?:^|,)\s*multipart\/byteranges(?:\s*[;,]|$)/iu.test(upstreamRes.headers.get('Content-Type') ?? ''))) {
+    } else if (contentRange !== null || !multipart && /(?:^|,)\s*multipart\//iu.test(type ?? '')) {
       discardResponse(upstreamRes);
       return new Response('Unexpected upstream byte range.', { status: 502, headers: corsHeaders });
     }

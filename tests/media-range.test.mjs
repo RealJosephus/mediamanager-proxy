@@ -363,6 +363,49 @@ test('a multipart body cannot supply a single range or an entire media file', as
   }
 });
 
+test('only an unambiguous multi-range response can carry a MIME envelope', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) {
+    for (const type of ['multipart/mixed; boundary=a', 'video/mp4, multipart/related; boundary=a',
+      'multipart/byteranges', 'multipart/byteranges; boundary=a; boundary=b', 'multipart/byteranges; boundary=""',
+      'multipart/byteranges; boundary="ab "', 'multipart/byteranges; boundary=a, video/mp4',
+      'multipart/byteranges; boundary=' + 'x'.repeat(71), 'video/mp4']) {
+      for (const status of [200, 206]) {
+        let cancelled = 0;
+        const headers = new Headers({ 'Content-Type': type, ETag: '"origin"' });
+        if (type === 'video/mp4') headers.set('Content-Range', '');
+        const response = await handle(new Request(address, { method,
+          headers: status === 206 ? { Range: 'bytes=0-1,4-5' } : {} }), {
+          PROXY_SIGNING_SECRET: secret,
+          upstreamFetch: async () => new Response(new ReadableStream({ cancel() { cancelled++; } }), { status, headers }),
+        });
+        assert.equal(response.status, 502, type);
+        assert.equal(response.headers.has('ETag'), false);
+        assert.notEqual(response.headers.get('Content-Type'), type);
+        assert.equal(cancelled, 1);
+      }
+    }
+    const body = '--a,b\r\nContent-Range: bytes 0-1/8\r\n\r\nab\r\n--a,b\r\nContent-Range: bytes 4-5/8\r\n\r\nef\r\n--a,b--\r\n';
+    const type = 'Multipart/ByteRanges; charset=us-ascii; boundary="a,b"';
+    for (const range of ['bytes=0-1, 4-5', 'bytes=0-1,', 'bytes=0-1,5-4', 'items=0-1,4-5', 'bytes=0-1,-0']) {
+      const response = await handle(new Request(address, { method, headers: { Range: range } }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(body, {
+          status: 206, headers: { 'Content-Type': type, 'Content-Length': String(body.length) },
+        }),
+      });
+      if (range !== 'bytes=0-1, 4-5') { assert.equal(response.status, 502, range); continue; }
+      assert.equal(response.status, 206);
+      assert.equal(response.headers.get('Content-Type'), type);
+      assert.equal(response.headers.get('Content-Length'), String(body.length));
+      assert.equal(await response.text(), method === 'HEAD' ? '' : body);
+    }
+  }
+});
+
 test('public end-of-media checks preserve the full file length and reject a reversed or missing range', () => {
   const headers = new Headers({ 'Content-Range': 'bytes */9007199254740993' });
   assert.equal(confirmsEndOfMedia('bytes=9007199254740993-', headers), true);

@@ -146,6 +146,36 @@ export function confirmsEndOfMedia(requested, headers) {
   return (!request[2] || BigInt(request[2]) >= start) && start >= BigInt(match[1]);
 }
 
+/** A multipart envelope is valid only for a request with multiple byte
+ * ranges. A comma in a quoted MIME boundary is part of that boundary.
+ * @param {string | null} requested @param {string | null} type */
+export function isByteRangeEnvelope(requested, type) {
+  if (!requested || !type || !/^bytes\s*=/iu.test(requested)) return false;
+  const spans = requested.slice(requested.indexOf('=') + 1).split(',');
+  if (spans.length < 2 || !spans.every(span => {
+    const match = byteRequest.exec('bytes=' + span);
+    if (!match) return false;
+    if (!match[1]) return !!match[2] && BigInt(match[2]) > 0n;
+    return !match[2] || BigInt(match[2]) >= BigInt(match[1]);
+  })) return false;
+  const start = /^multipart\/byteranges\s*/iu.exec(type);
+  if (!start) return false;
+  // Parse each parameter once. Reject combined Content-Type fields, missing
+  // or repeated boundaries, and incomplete quoted values.
+  const parameter = /;\s*([!#$%&'*+.^_\x60|~a-zA-Z0-9-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~a-zA-Z0-9-]+))\s*/uy;
+  parameter.lastIndex = start[0].length;
+  let boundary = false;
+  while (parameter.lastIndex < type.length) {
+    const part = parameter.exec(type);
+    if (!part) return false;
+    if (part[1].toLowerCase() !== 'boundary') continue;
+    const value = part[2] === undefined ? part[3] : part[2].replace(/\\(.)/gu, '$1');
+    if (boundary || !/^[a-zA-Z0-9'()+_,./:=? -]{1,70}$/u.test(value) || value.endsWith(' ')) return false;
+    boundary = true;
+  }
+  return boundary;
+}
+
 /**
  * Check a single partial response against the original request, before forwarding
  * any headers. A closed file read can be clipped at EOF, a Cluster cannot.
