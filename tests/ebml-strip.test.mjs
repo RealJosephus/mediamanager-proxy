@@ -93,6 +93,46 @@ test('indexed delivery and relay verification require exact Cluster ticks even a
   }
 });
 
+test('a BlockGroup has one exact duration before or after its Block, including at a relay', () => {
+  const block = makeElement([0xa1], Uint8Array.of(0x82, 0xff, 0xf0, 0, 88));
+  const valid = makeElement([0x9b], Uint8Array.of(0, 31, 255, 255, 255, 255, 255, 255));
+  const wider = makeElement([0x9b], Uint8Array.of(32, 0, 0, 0, 0, 0, 1));
+  const oversized = makeElement([0x9b], new Uint8Array(9));
+  /** @param {Uint8Array[]} parts */
+  const group = (...parts) => makeElement([0xa0], Uint8Array.of(...parts.flatMap(part => [...part])));
+  const kept = makeCluster(42, [group(valid, block), group(block, valid)]);
+  const invalid = [group(valid, block, valid), group(block, oversized), group(block, wider), group(wider, block), valid];
+  for (const preserveOffsets of [true, false]) {
+    const { output } = stripMatroskaClusterBuffer(kept, [2], { preserveOffsets });
+    assert.deepEqual(output.slice(12), kept.slice(5));
+    for (const step of [1, 3, 7, kept.length]) {
+      for (const element of [undefined, ...invalid]) {
+        const source = element ? makeCluster(42, [element]) : kept;
+        const filtered = Uint8Array.of(...output.slice(0, 12), ...source.slice(5));
+        const relay = MatroskaClusterStripper.verifyWindow({ keepTracks: [2], windowLength: source.length, preserveOffsets });
+        const verify = () => {
+          for (let at = 0; at < filtered.length; at += step) relay.push(filtered.subarray(at, at + step));
+          relay.finish();
+        };
+        if (element) assert.throws(verify, /duration/);
+        else verify();
+        for (const tracks of [[2], [1]]) {
+          const strip = new MatroskaClusterStripper(tracks, source.length, preserveOffsets);
+          const produce = () => {
+            /** @type {Uint8Array[]} */
+            const parts = [];
+            for (let at = 0; at < source.length; at += step) strip.push(source.subarray(at, at + step), part => parts.push(part));
+            strip.finish();
+            if (tracks[0] === 2) assert.deepEqual(concatUint8Arrays(parts, strip.stats().retainedBytes), output);
+          };
+          if (element) assert.throws(produce, /duration/);
+          else produce();
+        }
+      }
+    }
+  }
+});
+
 test('a relay rejects impossible declared lengths before reading a window and checks the exact end', () => {
   const input = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x84, 0xe7, 0x80, 0xec, 0x80);
   for (const preserveOffsets of [true, false]) {

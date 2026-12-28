@@ -20,6 +20,7 @@ export const ID_CLUSTER_PREV_SIZE = 0xab;
 const ID_SIMPLE_BLOCK = 0xa3;
 export const ID_BLOCK_GROUP = 0xa0;
 export const ID_BLOCK = 0xa1;
+export const ID_BLOCK_DURATION = 0x9b;
 export const ID_BLOCK_VIRTUAL = 0xa2;
 export const ID_ENCRYPTED_BLOCK = 0xaf;
 export const ID_CRC32 = 0xbf;
@@ -226,15 +227,17 @@ export function readElementHeader(bytes, at, position, inGroup, inCluster, index
   let length = id.width + size.width;
   const end = position + length + size.value;
   let track;
-  if (inCluster && !inGroup && id.id === ID_CLUSTER_TIMESTAMP) {
-    if (size.value > 8) throw Error('Invalid Cluster timestamp.');
-    // Indexed readers compare exact Segment ticks to Cues. Keep wide values
-    // with the header until the complete integer is available, even on a relay.
+  if (id.id === ID_BLOCK_DURATION && !inGroup) throw Error('Misplaced Block duration.');
+  if (inCluster && !inGroup && id.id === ID_CLUSTER_TIMESTAMP || inGroup && id.id === ID_BLOCK_DURATION) {
+    const field = inGroup ? 'Block duration' : 'Cluster timestamp';
+    if (size.value > 8) throw Error('Invalid ' + field + '.');
+    // Indexed readers need exact timestamps and display intervals. Keep
+    // wide values with the header even on a fragmented relay.
     if (indexed && size.value > 6) {
       if (available < length + size.value) return;
       let ticks = 0;
       while (position + length < end) ticks = ticks * 256 + bytes[at + length++];
-      if (!Number.isSafeInteger(ticks)) throw Error('Invalid indexed Cluster timestamp.');
+      if (!Number.isSafeInteger(ticks)) throw Error('Invalid indexed ' + field + '.');
     }
   } else if (inGroup ? id.id === ID_BLOCK : inCluster && id.id === ID_SIMPLE_BLOCK) {
     const number = tryReadVintValue(bytes, at + length, available - length, false);

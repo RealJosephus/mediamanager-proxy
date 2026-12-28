@@ -2,7 +2,7 @@
 
 import {
   ID_SEGMENT, ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
-  ID_CLUSTER_PREV_SIZE, ID_BLOCK_GROUP, ID_BLOCK, ID_BLOCK_VIRTUAL, ID_ENCRYPTED_BLOCK,
+  ID_CLUSTER_PREV_SIZE, ID_BLOCK_GROUP, ID_BLOCK, ID_BLOCK_DURATION, ID_BLOCK_VIRTUAL, ID_ENCRYPTED_BLOCK,
   ID_CRC32, ID_VOID, CLUSTER_CHILDREN, segmentHeader, clusterHeader, TOP_LEVEL_4BYTE_IDS,
   BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, WindowBudget, WindowCoverage, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
@@ -32,6 +32,7 @@ export class MatroskaClusterStripper {
   /** @type {WindowBudget | undefined} */
   #budget;
   #groupElements = 0;
+  #groupDuration = false;
   #payloadEnd = 0;
   /** @type {boolean | Prefix} */
   #destination = false;
@@ -228,6 +229,7 @@ export class MatroskaClusterStripper {
           if (!this.#groupEnd && id === ID_BLOCK_GROUP) {
             this.#groupEnd = end;
             this.#groupElements = 1;
+            this.#groupDuration = false;
             this.#groupKeep = undefined;
             this.#groupPrefix.append(header);
           } else {
@@ -253,6 +255,10 @@ export class MatroskaClusterStripper {
               if (this.#groupEnd) this.#groupKeep = keep;
               this.#destination = keep;
             } else if (this.#groupEnd) {
+              if (id === ID_BLOCK_DURATION) {
+                if (this.#groupDuration) throw Error('Duplicate Block duration.');
+                this.#groupDuration = true;
+              }
               if (this.#groupKeep === undefined) this.#groupElements++;
               else if (this.#groupKeep) this.#budget?.elements();
               this.#destination = this.#groupKeep ?? this.#groupPrefix;
