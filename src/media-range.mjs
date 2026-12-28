@@ -150,7 +150,9 @@ export function confirmsEndOfMedia(requested, headers) {
   const request = byteRequest.exec(requested ?? '');
   const match = /^bytes \*\/(\d+)$/iu.exec(headers.get('Content-Range') ?? '');
   if (!request || !match || !request[1] && !request[2]) return false;
-  if (!request[1]) return BigInt(request[2]) === 0n;
+  // A positive suffix covers the whole object when it is shorter than
+  // requested. Only an empty object has no byte to return in that case.
+  if (!request[1]) return BigInt(request[2]) === 0n || BigInt(match[1]) === 0n;
   const start = BigInt(request[1]);
   return (!request[2] || BigInt(request[2]) >= start) && start >= BigInt(match[1]);
 }

@@ -642,6 +642,13 @@ test('public end-of-media checks preserve the full file length and reject a reve
   for (const range of [undefined, 'bytes=9007199254740992-', 'bytes=9007199254740993-1', 'bytes=-1', 'bytes=0-1,2-3']) {
     assert.equal(confirmsEndOfMedia(range, headers), false);
   }
+  headers.set('Content-Range', 'bytes */000');
+  for (const range of ['bytes=-1', 'bytes=-9007199254740993', 'bytes=0-']) {
+    assert.equal(confirmsEndOfMedia(range, headers), true);
+  }
+  for (const range of ['bytes=-', 'bytes=3-2', 'bytes=-1,2-3']) {
+    assert.equal(confirmsEndOfMedia(range, headers), false);
+  }
 });
 
 test('accept only consistent unsatisfied media ranges and discard upstream diagnostics', async () => {
@@ -661,6 +668,17 @@ test('accept only consistent unsatisfied media ranges and discard upstream diagn
       assert.equal(result.status, eof ? 416 : 502);
       assert.equal(result.headers.get('Content-Range'), eof ? 'bytes */16' : null);
       assert.equal(result.headers.get('Content-Length'), null);
+      assert.equal(await result.text(), '');
+    }
+    for (const size of [0, 1]) {
+      const result = await handle(new Request(address, { method, headers: { Range: 'bytes=-8192', 'If-Range': '"current"' } }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response('private diagnostics', { status: 416,
+          headers: { 'Content-Range': 'bytes */' + size, ETag: '"current"', 'Content-Type': 'text/html' } }),
+      });
+      assert.equal(result.status, size === 0 ? 416 : 502);
+      assert.equal(result.headers.get('Content-Range'), size === 0 ? 'bytes */0' : null);
+      assert.equal(result.headers.has('Content-Type'), false);
       assert.equal(await result.text(), '');
     }
     for (const tag of ['"current"', '"previous"', '']) {
