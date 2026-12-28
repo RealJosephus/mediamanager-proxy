@@ -16,7 +16,7 @@ test('a relay verifies selected blocks, laces and decoded sparse extents across 
   const video = makeSimpleBlock(1, 0, 8, 77);
   const foreign = makeSimpleBlock(2, 0, 90, 12);
   const subtitle = makeSubtitleBlockGroup(3, 300, 'caption');
-  const block = makeElement([0xa1], Uint8Array.of(0x81, 0, 1, 0x84, 1, 12, 31));
+  const block = makeElement([0xa1], Uint8Array.of(0x81, 0, 1, 0x04, 1, 12, 31));
   const nested = makeElement([0xa0], concatUint8Arrays([tiny, block, tiny], block.length + 4));
   const input = makeCluster(0, [tiny, video, tiny, subtitle, nested, foreign]);
   const keepTracks = [1, 3];
@@ -179,7 +179,7 @@ test('indexed responses and relays charge sparse records after coalescing omitte
 
 test('the indexed element budget counts nested fields on both sides of a retained Block only', () => {
   const tiny = makeElement([0xec], new Uint8Array());
-  const block = makeElement([0xa1], Uint8Array.of(0x81, 0, 1, 0x80, 77));
+  const block = makeElement([0xa1], Uint8Array.of(0x81, 0, 1, 0, 77));
   for (const extra of [0, 1]) {
     // One Timestamp, the group itself, one leading Void and the Block.
     const body = new Uint8Array(tiny.length + block.length + (131068 + extra) * tiny.length);
@@ -610,6 +610,36 @@ test('Xiph, fixed and EBML laces span chunks without rewriting selected frame by
     for (const step of [1, 5, cluster.length]) for (const sparse of [false, true]) {
       const result = await windowResponse(cluster, step, sparse);
       assert.deepEqual(result.slice(16), Uint8Array.of(...simple, ...group));
+    }
+  }
+});
+
+test('block flags remain valid through selection, fragmented headers and relay verification', async () => {
+  for (const grouped of [false, true]) {
+    const frame = (/** @type {number} */ flags) => {
+      const body = Uint8Array.of(0x40, 1, 0, 0, flags, 19);
+      return grouped ? makeElement([0xa0], makeElement([0xa1], body)) : makeElement([0xa3], body);
+    };
+    const invisible = frame(grouped ? 8 : 0x89);
+    const source = makeCluster(0, [invisible]);
+    for (const preserveOffsets of [false, true]) {
+      const output = await windowResponse(source, 1, preserveOffsets);
+      assert.deepEqual(output.slice(-invisible.length), invisible);
+      for (const flag of grouped ? [0x10, 0x20, 0x40, 0x80] : [0x10, 0x20, 0x40]) {
+        const invalid = makeCluster(0, [frame(flag)]);
+        for (const tracks of [[1], [2]]) {
+          assert.throws(() => stripMatroskaClusterBuffer(invalid, tracks), /Reserved Cluster block flags/);
+          assert.throws(() => stripMatroskaClusterBuffer(invalid, tracks, { preserveOffsets }), /Reserved Cluster block flags/);
+        }
+        await assert.rejects(windowResponse(invalid, 1, preserveOffsets), /Reserved Cluster block flags/);
+        const damaged = output.slice();
+        damaged[damaged.length - 2] = flag;
+        const verifier = MatroskaClusterStripper.verifyWindow({ keepTracks: [1], windowLength: source.length, preserveOffsets });
+        assert.throws(() => {
+          for (const byte of damaged) verifier.push(Uint8Array.of(byte));
+          verifier.finish();
+        }, /Reserved Cluster block flags/);
+      }
     }
   }
 });

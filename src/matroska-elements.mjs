@@ -248,6 +248,10 @@ export function readElementHeader(bytes, at, position, inGroup, inCluster, index
     // Reject it before classifying a block as disposable.
     if (!trackNumber(track) || position + length >= end) throw Error('Invalid Cluster block header.');
     if (available < length) return;
+    // RFC 9559 sections 10.1 and 10.2. Only a SimpleBlock has a keyframe
+    // bit. Invisible frames are still needed to maintain decoder state.
+    const flags = bytes[at + length - 1];
+    if (flags & (inGroup ? 0xf0 : 0x70)) throw Error('Reserved Cluster block flags.');
   }
   return { id: id.id, end, length, track };
 }
