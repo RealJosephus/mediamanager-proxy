@@ -57,6 +57,58 @@ test('a relay verifies selected blocks, laces and decoded sparse extents across 
   assert.throws(() => verify(compact, false, 1, Infinity), /length/);
 });
 
+test('indexed responses and relays charge sparse records after coalescing omitted source elements', () => {
+  const tiny = makeElement([0xec], new Uint8Array());
+  const video = makeSimpleBlock(1, 0, 1, 77);
+  const pair = Uint8Array.of(...tiny, ...tiny, ...video);
+  const body = new Uint8Array(16384 * pair.length);
+  for (let at = 0; at < body.length; at += pair.length) body.set(pair, at);
+  const input = makeCluster(0, [body]);
+  const output = stripMatroskaClusterBuffer(input, [1], { preserveOffsets: true }).output;
+  assert.equal(output.length, 16 + 16384 * (6 + video.length));
+  const verifier = MatroskaClusterStripper.verifyWindow({ keepTracks: [1], windowLength: input.length, preserveOffsets: true });
+  for (let offset = 0; offset < output.length; offset += 127) verifier.push(output.subarray(offset, offset + 127));
+  verifier.finish();
+
+  const more = makeCluster(0, [body, tiny]);
+  assert.throws(() => stripMatroskaClusterBuffer(more, [1], { preserveOffsets: true }), /sparse gap budget/);
+  assert.equal(stripMatroskaClusterBuffer(more, [1], { preserveOffsets: false }).stats.retainedBlocks, 16384);
+  const extra = MatroskaClusterStripper.verifyWindow({ keepTracks: [1], windowLength: more.length, preserveOffsets: true });
+  extra.push(output);
+  assert.throws(() => extra.push(Uint8Array.of(0xec, 0x84, 0, 0, 0, 2)), /sparse gap budget/);
+});
+
+test('the indexed element budget counts nested fields on both sides of a retained Block only', () => {
+  const tiny = makeElement([0xec], new Uint8Array());
+  const block = makeElement([0xa1], Uint8Array.of(0x81, 0, 1, 0x80, 77));
+  for (const extra of [0, 1]) {
+    // One Timestamp, the group itself, one leading Void and the Block.
+    const body = new Uint8Array(tiny.length + block.length + (131068 + extra) * tiny.length);
+    body.set(tiny);
+    body.set(block, tiny.length);
+    for (let at = tiny.length + block.length; at < body.length; at += tiny.length) body.set(tiny, at);
+    const input = makeCluster(0, [makeElement([0xa0], body)]);
+    const sequential = stripMatroskaClusterBuffer(input, [1]).output;
+    for (const preserveOffsets of [true, false]) {
+      const encode = () => stripMatroskaClusterBuffer(input, [1], { preserveOffsets }).output;
+      const verify = () => {
+        const reader = MatroskaClusterStripper.verifyWindow({ keepTracks: [1], windowLength: input.length, preserveOffsets });
+        for (let at = 0; at < sequential.length; at += 991) reader.push(sequential.subarray(at, at + 991));
+        reader.finish();
+      };
+      if (extra) {
+        assert.throws(encode, /element budget/);
+        assert.throws(verify, /element budget/);
+      } else {
+        assert.deepEqual(encode(), sequential);
+        verify();
+      }
+      const removed = stripMatroskaClusterBuffer(input, [2], { preserveOffsets });
+      assert.equal(removed.output.length, preserveOffsets ? 22 : 16);
+    }
+  }
+});
+
 test('transferring generated headers cannot detach a second Cluster or another response', () => {
   const cluster = makeCluster(0, [makeSimpleBlock(1, 0, 800, 0x11)]);
   const segment = makeElement([0x18, 0x53, 0x80, 0x67], concatUint8Arrays([cluster, cluster], 2 * cluster.length));

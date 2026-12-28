@@ -4,7 +4,7 @@ import {
   ID_SEGMENT, ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
   ID_CLUSTER_PREV_SIZE, ID_BLOCK_GROUP, ID_BLOCK, ID_BLOCK_VIRTUAL, ID_ENCRYPTED_BLOCK,
   ID_CRC32, ID_VOID, CLUSTER_CHILDREN, segmentHeader, clusterHeader, TOP_LEVEL_4BYTE_IDS,
-  BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, WindowCoverage, STALE_SEGMENT_FIELDS,
+  BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, WindowBudget, WindowCoverage, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
 import { checkedTrackSet } from './track-selection.mjs';
 import { transformMediaBody } from './media-range.mjs';
@@ -29,6 +29,9 @@ export class MatroskaClusterStripper {
   #segment = new SegmentBounds();
   /** @type {WindowCoverage | undefined} */
   #coverage;
+  /** @type {WindowBudget | undefined} */
+  #budget;
+  #groupElements = 0;
   #payloadEnd = 0;
   /** @type {boolean | Prefix} */
   #destination = false;
@@ -59,6 +62,7 @@ export class MatroskaClusterStripper {
     }
     if (preserveOffsets && windowLength === undefined) throw Error('Sparse output requires a Cluster window.');
     this.#windowLength = windowLength;
+    if (windowLength !== undefined) this.#budget = new WindowBudget();
     this.#sparse = preserveOffsets;
     this.#keepTracks = checkedTrackSet(keepTracks);
   }
@@ -68,6 +72,7 @@ export class MatroskaClusterStripper {
   static verifyWindow(options) {
     const parser = new MatroskaClusterStripper(options.keepTracks);
     parser.#coverage = new WindowCoverage(options.windowLength, !!options.preserveOffsets);
+    parser.#budget = new WindowBudget();
     const discard = () => {};
     return {
       /** @param {Uint8Array} bytes */
@@ -113,6 +118,7 @@ export class MatroskaClusterStripper {
     const flushGap = () => {
       const gap = this.#pendingGap;
       if (!gap) return;
+      this.#budget?.gap();
       this.#pendingGap = 0;
       this.#retainedBytes += 6;
       emit(Uint8Array.of(ID_VOID, 0x84, gap >>> 24, gap >>> 16, gap >>> 8, gap));
@@ -212,6 +218,7 @@ export class MatroskaClusterStripper {
           }
           if (!this.#groupEnd && id === ID_BLOCK_GROUP) {
             this.#groupEnd = end;
+            this.#groupElements = 1;
             this.#groupKeep = undefined;
             this.#groupPrefix.append(header);
           } else {
@@ -222,6 +229,9 @@ export class MatroskaClusterStripper {
               if (!keep && this.#coverage) throw Error('Unexpected track in filtered Cluster.');
               if (this.#groupEnd && this.#groupKeep !== undefined) throw Error('Duplicate Block in Cluster group.');
               if (keep) {
+                // The group and pre-Block metadata only become part of the
+                // response once its track is known.
+                this.#budget?.elements(this.#groupEnd ? this.#groupElements + 1 : 1);
                 this.#retainedBlocks++;
                 openCluster();
                 if (this.#groupEnd) output(this.#groupPrefix.take());
@@ -234,11 +244,15 @@ export class MatroskaClusterStripper {
               if (this.#groupEnd) this.#groupKeep = keep;
               this.#destination = keep;
             } else if (this.#groupEnd) {
+              if (this.#groupKeep === undefined) this.#groupElements++;
+              else if (this.#groupKeep) this.#budget?.elements();
               this.#destination = this.#groupKeep ?? this.#groupPrefix;
             } else if (id === ID_CLUSTER_PREV_SIZE || id === ID_CLUSTER_POSITION || id === ID_CRC32 || id === ID_VOID) {
+              if (this.#coverage) this.#budget?.gap();
               omit(end - start);
               this.#destination = false;
             } else {
+              this.#budget?.elements();
               if (id === ID_CLUSTER_TIMESTAMP) {
                 if (this.#timestamp || end - this.#position > 8) throw Error('Invalid Cluster timestamp.');
                 this.#timestamp = true;

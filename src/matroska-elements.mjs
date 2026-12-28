@@ -46,6 +46,23 @@ export const TOP_LEVEL_4BYTE_IDS = new Set([
 // carry the original index, including any per-track cue positions.
 export const STALE_SEGMENT_FIELDS = new Set([ID_SEEK_HEAD, ID_CUES, ID_CRC32]);
 
+/** Indexed windows must fit the decoder's validation and offset tables.
+ * Charge the transmitted representation, not the media being removed. */
+export class WindowBudget {
+  #elements = 0;
+  #gaps = 0;
+
+  elements(count = 1) {
+    this.#elements += count;
+    if (this.#elements > 131072) throw Error('Filtered Cluster exceeded the element budget.');
+  }
+
+  gap() {
+    if (++this.#gaps > 16384) throw Error('Filtered Cluster exceeded the sparse gap budget.');
+    this.elements();
+  }
+}
+
 /** Reconstruct the source extent of an already filtered Cluster. The relay
  * knows the original window length, but only the decoder has the original
  * 5–12 byte Cluster header. Never infer its width from the replacement. */
