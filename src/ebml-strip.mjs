@@ -179,7 +179,7 @@ export class MatroskaClusterStripper {
           this.#scratchLen += take;
         }
         const field = readElementHeader(carried ? source.subarray(0, this.#scratchLen) : source, at,
-          this.#position, !!this.#groupEnd, !!this.#clusterEnd);
+          this.#position, !!this.#groupEnd, !!this.#clusterEnd, !!this.#budget);
         if (!field) {
           if (!carried) {
             this.#scratch.set(chunk.subarray(offset));
@@ -263,7 +263,7 @@ export class MatroskaClusterStripper {
             } else {
               this.#budget?.elements();
               if (id === ID_CLUSTER_TIMESTAMP) {
-                if (this.#timestamp || end - this.#position > 8) throw Error('Invalid Cluster timestamp.');
+                if (this.#timestamp) throw Error('Duplicate Cluster timestamp.');
                 this.#timestamp = true;
               } else if (id !== ID_CLUSTER_SILENT_TRACKS) openCluster();
               this.#destination = this.#clusterHeaderBytes ? this.#clusterPrefix : true;

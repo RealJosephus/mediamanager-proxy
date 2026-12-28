@@ -216,8 +216,8 @@ function tryReadVintValue(buf, offset, available, allowUnknown, maxWidth = 8) {
 }
 
 /** @param {Uint8Array} bytes @param {number} at
- * @param {number} position @param {boolean} inGroup @param {boolean} inCluster */
-export function readElementHeader(bytes, at, position, inGroup, inCluster) {
+ * @param {number} position @param {boolean} inGroup @param {boolean} inCluster @param {boolean} indexed */
+export function readElementHeader(bytes, at, position, inGroup, inCluster, indexed) {
   const available = bytes.length - at;
   const id = tryReadEbmlId(bytes, at, available);
   if (!id) return;
@@ -226,7 +226,17 @@ export function readElementHeader(bytes, at, position, inGroup, inCluster) {
   let length = id.width + size.width;
   const end = position + length + size.value;
   let track;
-  if (inGroup ? id.id === ID_BLOCK : inCluster && id.id === ID_SIMPLE_BLOCK) {
+  if (inCluster && !inGroup && id.id === ID_CLUSTER_TIMESTAMP) {
+    if (size.value > 8) throw Error('Invalid Cluster timestamp.');
+    // Indexed readers compare exact Segment ticks to Cues. Keep wide values
+    // with the header until the complete integer is available, even on a relay.
+    if (indexed && size.value > 6) {
+      if (available < length + size.value) return;
+      let ticks = 0;
+      while (position + length < end) ticks = ticks * 256 + bytes[at + length++];
+      if (!Number.isSafeInteger(ticks)) throw Error('Invalid indexed Cluster timestamp.');
+    }
+  } else if (inGroup ? id.id === ID_BLOCK : inCluster && id.id === ID_SIMPLE_BLOCK) {
     const number = tryReadVintValue(bytes, at + length, available - length, false);
     if (!number) return;
     track = number.value;

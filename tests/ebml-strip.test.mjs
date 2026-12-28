@@ -57,6 +57,42 @@ test('a relay verifies selected blocks, laces and decoded sparse extents across 
   assert.throws(() => verify(compact, false, 1, Infinity), /length/);
 });
 
+test('indexed delivery and relay verification require exact Cluster ticks even across split integers', () => {
+  const block = makeSimpleBlock(1, 0, 8, 77);
+  for (const width of [7, 8]) {
+    for (const ticks of [0n, 2n ** 53n - 1n, 2n ** 53n, 2n ** 53n + 1n]) {
+      const integer = new Uint8Array(8);
+      new DataView(integer.buffer).setBigUint64(0, ticks);
+      const timestamp = makeElement([0xe7], integer.subarray(8 - width));
+      const input = makeElement([0x1f, 0x43, 0xb6, 0x75], Uint8Array.of(...timestamp, ...block));
+      const { output } = stripMatroskaClusterBuffer(input, [1]);
+      assert.deepEqual(output.slice(-timestamp.length - block.length), input.slice(-timestamp.length - block.length));
+      for (const preserveOffsets of [false, true]) {
+        for (const step of [1, 2, 7, input.length]) {
+          const options = { keepTracks: [1], windowLength: input.length, preserveOffsets };
+          const strip = new MatroskaClusterStripper([1], input.length, preserveOffsets);
+          const relay = MatroskaClusterStripper.verifyWindow(options);
+          const produce = () => {
+            /** @type {Uint8Array[]} */
+            const parts = [];
+            for (let i = 0; i < input.length; i += step) strip.push(input.subarray(i, i + step), part => parts.push(part));
+            strip.finish();
+            assert.deepEqual(concatUint8Arrays(parts, strip.stats().retainedBytes), output);
+          };
+          const verify = () => {
+            for (let i = 0; i < output.length; i += step) relay.push(output.subarray(i, i + step));
+            relay.finish();
+          };
+          for (const read of [produce, verify]) {
+            if (ticks > BigInt(Number.MAX_SAFE_INTEGER)) assert.throws(read, /timestamp/);
+            else read();
+          }
+        }
+      }
+    }
+  }
+});
+
 test('a relay rejects impossible declared lengths before reading a window and checks the exact end', () => {
   const input = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x84, 0xe7, 0x80, 0xec, 0x80);
   for (const preserveOffsets of [true, false]) {
