@@ -503,6 +503,34 @@ test('a complete Cluster cannot disguise a truncated or oversized full-file stri
   }
 });
 
+test('raw reads normalize a decimal zero and expose representation metadata across origins', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) for (const count of ['0', '000', '', '+0', '0, 0', '0e0', '01']) {
+    const request = new Request(address, { method, headers: { Origin: 'https://player.example', Range: 'bytes=0-3' } });
+    const result = await handle(request, {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async () => new Response(method === 'GET' ? 'data' : null, { status: 206, headers: {
+        'X-Stream-Stripped-Bytes': count, 'Content-Range': 'bytes 0-3/7', 'Last-Modified': 'Sun, 06 Nov 1994 08:49:37 GMT',
+      } }),
+    });
+    if (count === '0' || count === '000') {
+      assert.equal(result.status, 206);
+      assert.equal(result.headers.get('X-Stream-Stripped-Bytes'), '0');
+      assert.equal(result.headers.get('Last-Modified'), 'Sun, 06 Nov 1994 08:49:37 GMT');
+      const exposed = result.headers.get('Access-Control-Expose-Headers')?.split(', ');
+      for (const name of ['Content-Encoding', 'Last-Modified', 'ETag', 'Date', 'X-Stream-Stripped-Bytes'])
+        assert.ok(exposed?.includes(name));
+      assert.equal(await result.text(), method === 'GET' ? 'data' : '');
+    } else {
+      assert.equal(result.status, 502);
+      assert.equal(result.body, null);
+    }
+  }
+});
+
 test('raw reads and filtering reject transformed media and ambiguous origin versions before streaming', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',

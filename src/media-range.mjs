@@ -114,7 +114,7 @@ const transformHeaders = ['X-Stream-Raw-Bytes', 'X-Stream-Retained-Bytes', 'X-St
  * means these bytes cannot be addressed as offsets in the original file.
  * @param {Headers} headers */
 export function hasMediaTransform(headers) {
-  return (headers.get('X-Stream-Stripped-Bytes') ?? '0') !== '0'
+  return !/^0+$/u.test(headers.get('X-Stream-Stripped-Bytes') ?? '0')
     || transformHeaders.some(name => headers.has(name));
 }
 
