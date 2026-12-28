@@ -46,6 +46,8 @@ export const TOP_LEVEL_4BYTE_IDS = new Set([
 // carry the original index, including any per-track cue positions.
 export const STALE_SEGMENT_FIELDS = new Set([ID_SEEK_HEAD, ID_CUES, ID_CRC32]);
 
+const maxSparseGaps = 16384;
+
 /** Indexed windows must fit the decoder's validation and offset tables.
  * Charge the transmitted representation, not the media being removed. */
 export class WindowBudget {
@@ -58,7 +60,7 @@ export class WindowBudget {
   }
 
   gap() {
-    if (++this.#gaps > 16384) throw Error('Filtered Cluster exceeded the sparse gap budget.');
+    if (++this.#gaps > maxSparseGaps) throw Error('Filtered Cluster exceeded the sparse gap budget.');
     this.elements();
   }
 }
@@ -73,10 +75,18 @@ export class WindowCoverage {
   #gapBytes = 0;
   #gap = 0;
 
-  /** @param {number} sourceLength @param {boolean} sparse */
-  constructor(sourceLength, sparse) {
+  /** @param {number} sourceLength @param {boolean} sparse @param {number} [encodedLength] */
+  constructor(sourceLength, sparse, encodedLength) {
     if (!Number.isSafeInteger(sourceLength) || sourceLength < 5 || sourceLength > 128 * 1024 * 1024) {
       throw Error('Invalid Cluster length.');
+    }
+    // Both representations require at least a five-byte Cluster header
+    // and a two-byte Timestamp. Each offset record can add at most four
+    // bytes, and never replaces the Timestamp.
+    const gaps = sparse ? Math.min(maxSparseGaps, Math.floor((sourceLength - 7) / 2)) : 0;
+    if (encodedLength !== undefined && (!Number.isSafeInteger(encodedLength) || encodedLength < 7
+      || sourceLength < 7 || encodedLength > sourceLength + 7 + gaps * 4)) {
+      throw Error('Invalid encoded Cluster length.');
     }
     this.#remaining = sourceLength;
     this.#sparse = sparse;

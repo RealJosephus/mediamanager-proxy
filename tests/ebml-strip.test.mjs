@@ -57,6 +57,29 @@ test('a relay verifies selected blocks, laces and decoded sparse extents across 
   assert.throws(() => verify(compact, false, 1, Infinity), /length/);
 });
 
+test('a relay rejects impossible declared lengths before reading a window and checks the exact end', () => {
+  const input = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x84, 0xe7, 0x80, 0xec, 0x80);
+  for (const preserveOffsets of [true, false]) {
+    const { output } = stripMatroskaClusterBuffer(input, [1], { preserveOffsets });
+    const maximum = preserveOffsets ? 20 : 16;
+    /** @param {number} encodedLength */
+    const open = encodedLength => MatroskaClusterStripper.verifyWindow({
+      keepTracks: [1], windowLength: input.length, preserveOffsets, encodedLength,
+    });
+    for (const length of [0, 6, 7.5, NaN, Infinity, maximum + 1]) assert.throws(() => open(length), /encoded Cluster length/);
+    const valid = open(output.length);
+    valid.push(output.subarray(0, 3));
+    valid.push(output.subarray(3));
+    valid.finish();
+    const short = open(output.length - 1);
+    short.push(output.subarray(0, 3));
+    assert.throws(() => short.push(output.subarray(3)), /exceeded its encoded length/);
+    const incomplete = open(output.length);
+    incomplete.push(Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0xff, ...output.subarray(12)));
+    assert.throws(() => incomplete.finish(), /Incomplete encoded Cluster/);
+  }
+});
+
 test('indexed responses and relays charge sparse records after coalescing omitted source elements', () => {
   const tiny = makeElement([0xec], new Uint8Array());
   const video = makeSimpleBlock(1, 0, 1, 77);

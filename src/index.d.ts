@@ -10,8 +10,8 @@ export interface MatroskaStripStats {
 
 export declare class MatroskaClusterStripper {
   constructor(keepTracks: Iterable<number>, windowLength?: number, preserveOffsets?: boolean);
-  /** Incrementally check a filtered response against its original byte window. */
-  static verifyWindow(options: { keepTracks: Iterable<number>; windowLength: number; preserveOffsets?: boolean }): {
+  /** Check a filtered response against the original window and optional response Content-Length. */
+  static verifyWindow(options: { keepTracks: Iterable<number>; windowLength: number; preserveOffsets?: boolean; encodedLength?: number }): {
     push(bytes: Uint8Array): void;
     finish(): void;
   };

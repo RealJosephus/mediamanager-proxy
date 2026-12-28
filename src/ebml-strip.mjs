@@ -68,16 +68,25 @@ export class MatroskaClusterStripper {
   }
 
   /** Verify a relay without rewriting the received bytes or buffering frames.
-   * @param {{keepTracks: Iterable<number>, windowLength: number, preserveOffsets?: boolean}} options */
+   * @param {{keepTracks: Iterable<number>, windowLength: number, preserveOffsets?: boolean, encodedLength?: number}} options */
   static verifyWindow(options) {
     const parser = new MatroskaClusterStripper(options.keepTracks);
-    parser.#coverage = new WindowCoverage(options.windowLength, !!options.preserveOffsets);
+    const { encodedLength } = options;
+    parser.#coverage = new WindowCoverage(options.windowLength, !!options.preserveOffsets, encodedLength);
     parser.#budget = new WindowBudget();
     const discard = () => {};
     return {
       /** @param {Uint8Array} bytes */
-      push(bytes) { parser.push(bytes, discard); },
-      finish() { parser.finish(); },
+      push(bytes) {
+        if (encodedLength !== undefined && parser.#position + parser.#scratchLen + bytes.length > encodedLength) {
+          throw Error('Filtered Cluster exceeded its encoded length.');
+        }
+        parser.push(bytes, discard);
+      },
+      finish() {
+        parser.finish();
+        if (encodedLength !== undefined && parser.#position !== encodedLength) throw Error('Incomplete encoded Cluster.');
+      },
     };
   }
 
