@@ -165,7 +165,9 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       sourceBytes.subarray(fontOffset, last + 1), Buffer.from('\r\n--mkv--\r\n'),
     ]);
 
-    let activeInput = false, playbackChecks = 0, privateReads = 0;
+    let activeInput = false, privateReads = 0, login = 'viewer-session', selectedAudio = 1;
+    /** @type {string[]} */
+    const playbackChecks = [];
     const originServer = createServer((req, res) => {
       if (req.url === '/private.mkv') {
         privateReads++;
@@ -173,18 +175,21 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         if (req.headers.authorization !== 'Bearer approved') { res.writeHead(404).end('private storage path'); return; }
       }
       if (req.url?.startsWith('/api/')) {
-        if (req.headers['x-emby-token'] !== 'viewer-session') { res.writeHead(401).end(); return; }
+        if (req.headers['x-emby-token'] !== login) { res.writeHead(401).end('inactive media login'); return; }
+        const params = new URL(req.url, 'http://localhost').searchParams;
         if (req.url === '/api/Users/Me') {
           res.end(JSON.stringify({ Id: 'viewer', Policy: { EnableMediaPlayback: true } })); return;
         }
         if (req.url.startsWith('/api/Items/movie/PlaybackInfo?')) {
-          playbackChecks++;
+          playbackChecks.push(params.get('AudioStreamIndex') ?? '');
           res.end(JSON.stringify({ MediaSources: [{ Id: 'edition', Container: info.format.format_name, SupportsDirectPlay: true,
             ...(activeInput && { LiveStreamId: 'live-input', RequiresClosing: true }),
             MediaStreams: mediaStreams }] })); return;
         }
         if (!req.url.startsWith('/api/Videos/movie/stream?')) { res.writeHead(404).end(); return; }
-        if (req.headers['user-agent'] !== 'Jellyfin for Android/2.7.3 (Linux;Android 13) AndroidXMedia3/1.8.0') {
+        if (params.get('PlaySessionId') !== 'playing-' + selectedAudio || params.get('MediaSourceId') !== 'edition'
+          || params.get('Static') !== 'true' || req.headers['if-range'] !== '"origin-mkv"'
+          || req.headers['user-agent'] !== 'Jellyfin for Android/2.7.3 (Linux;Android 13) AndroidXMedia3/1.8.0') {
           res.writeHead(403).end(); return;
         }
       }
@@ -358,11 +363,20 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       const windows = findClusterWindows(sourceBytes);
       assert.ok(windows.length >= 2, 'Expected multiple Clusters in fixture');
       const issuer = edge;
-      const requestTicket = () => issuer.dispatchFetch(source + 'mediamanager-proxy/tickets', {
-        method: 'POST', headers: { Origin: playerOrigin, 'Content-Type': 'application/json', 'X-Emby-Token': 'viewer-session' },
-        body: JSON.stringify({ itemId: 'movie', mediaSourceId: 'edition', userId: 'viewer', audioStreamIndex: 1, audioStreamIndices,
-          playSessionId: 'playing', deviceId: 'test-device', directPlayProfile: { Container: 'mkv,matroska,webm', VideoCodec: 'h264', AudioCodec: 'flac,pcm_s24le' } }),
+      const requestTicket = (token = 'viewer-session') => issuer.dispatchFetch(source + 'mediamanager-proxy/tickets', {
+        method: 'POST', headers: { Origin: playerOrigin, 'Content-Type': 'application/json', 'X-Emby-Token': token },
+        body: JSON.stringify({ itemId: 'movie', mediaSourceId: 'edition', userId: 'viewer', audioStreamIndex: selectedAudio, audioStreamIndices,
+          playSessionId: 'playing-' + selectedAudio, deviceId: 'test-device', directPlayProfile: {
+            Container: 'mkv,matroska,webm', VideoCodec: 'h264', AudioCodec: selectedAudio === 1 ? 'flac' : 'pcm_s24le',
+          } }),
       });
+      async function authorize() {
+        const issued = await requestTicket(login);
+        assert.equal(issued.status, 200);
+        const approval = /** @type {{endpoint: string, audioStreamIndices: number[]}} */ (await issued.json());
+        assert.deepEqual(approval.audioStreamIndices, audioStreamIndices);
+        return approval.endpoint;
+      }
       // The server can expose a capture in progress and its finished
       // library file with the same edition ID and embedded streams.
       activeInput = true;
@@ -370,12 +384,8 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       assert.equal(following.status, 403);
       assert.equal(await following.text(), '');
       activeInput = false;
-      const issued = await requestTicket();
-      assert.equal(issued.status, 200);
-      assert.equal(playbackChecks, 2);
-      const approval = /** @type {{endpoint: string, audioStreamIndices: number[]}} */ (await issued.json());
-      assert.deepEqual(approval.audioStreamIndices, audioStreamIndices);
-      const { endpoint } = approval;
+      let endpoint = await authorize();
+      assert.deepEqual(playbackChecks, ['1', '1']);
       const fontRead = { headers: { Origin: playerOrigin, Range: `bytes=${fontOffset}-${last}`, 'If-Range': '"origin-mkv"' } };
       const combinedRead = { headers: { ...fontRead.headers, Range: combinedRange } };
       for (const response of [await fetch(signedUrl, combinedRead), await edge.dispatchFetch(signedUrl, combinedRead)]) {
@@ -402,6 +412,9 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         return new Uint8Array(await reply.arrayBuffer());
       }
       const parts = [];
+      const windowRead = { headers: { Origin: playerOrigin, 'If-Range': '"origin-mkv"' } };
+      /** @type {{endpoint: string, query: string, bytes: Uint8Array}[]} */
+      const selections = [];
       let next = 0;
       for (const [index, { start, end, width }] of windows.entries()) {
         if (next < start) parts.push(await fetchRaw(next, start));
@@ -413,20 +426,34 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         assert.equal(reply.headers.get('X-Stream-Window-Range'), `bytes ${start}-${end - 1}/${sourceBytes.byteLength}`);
         const part = new Uint8Array(await reply.arrayBuffer());
         assert.deepEqual([...part.subarray(0, 12)], [0x1f, 0x43, 0xb6, 0x75, 0x01, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        if (index === 1) {
+          // A different embedded track opens a fresh playback decision.
+          // The file, attachment offsets and source version stay the same.
+          selectedAudio = 2;
+          endpoint = await authorize();
+          assert.deepEqual(playbackChecks, ['1', '1', '2']);
+          assert.notEqual(endpoint, selections[0].endpoint);
+          const fontAgain = await edge.dispatchFetch(endpoint, fontRead);
+          assert.equal(fontAgain.status, 206);
+          assert.equal(fontAgain.headers.get('Content-Range'), `bytes ${fontOffset}-${last}/${sourceBytes.length}`);
+          assert.deepEqual(Buffer.from(await fontAgain.arrayBuffer()), font);
+        }
         const delegated = new URL(endpoint);
         delegated.searchParams.set('window', `${start}-${end - 1}`);
         delegated.searchParams.set('keepTracks', index ? '1,3,4' : '1,2,4');
         /** @type {Awaited<ReturnType<Miniflare['dispatchFetch']>>} */
-        const edgeWindow = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
+        const edgeWindow = await edge.dispatchFetch(delegated.href, windowRead);
         assert.equal(edgeWindow.status, 200);
         assert.equal(edgeWindow.headers.get('X-Stream-Strip-Mode'), 'client-proxy');
+        assert.equal(edgeWindow.headers.get('X-Stream-Source-ETag'), '"origin-mkv"');
+        assert.equal(edgeWindow.headers.get('X-Stream-Keep-Tracks'), index ? '1,3,4' : '1,2,4');
         assert.equal(edgeWindow.headers.get('X-Stream-Raw-Bytes'), String(end - start));
         assert.deepEqual(new Uint8Array(await edgeWindow.arrayBuffer()), part);
         window.searchParams.set('layout', 'sparse');
         delegated.searchParams.set('layout', 'sparse');
         const sparse = await fetch(window, request);
         /** @type {Awaited<ReturnType<Miniflare['dispatchFetch']>>} */
-        const workerSparse = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
+        const workerSparse = await edge.dispatchFetch(delegated.href, windowRead);
         for (const response of [sparse, workerSparse]) {
           assert.equal(response.status, 200);
           assert.equal(response.headers.get('X-Stream-Raw-Bytes'), String(end - start));
@@ -435,6 +462,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         }
         const reference = new Uint8Array(await sparse.arrayBuffer());
         assert.deepEqual(new Uint8Array(await workerSparse.arrayBuffer()), reference);
+        if (index < 2) selections.push({ endpoint, query: delegated.href.slice(endpoint.length), bytes: reference });
         // Keep the muxer's actual child bytes and all file coordinates. Both
         // deployments must emit the same gap map for the streaming size marker.
         const size = sourceBytes.slice(start + 4, start + 4 + width);
@@ -443,7 +471,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         try {
           const unknown = await fetch(window, request);
           /** @type {Awaited<ReturnType<Miniflare['dispatchFetch']>>} */
-          const unknownWorker = await edge.dispatchFetch(delegated.href, { headers: { Origin: playerOrigin } });
+          const unknownWorker = await edge.dispatchFetch(delegated.href, windowRead);
           for (const response of [unknown, unknownWorker]) {
             assert.equal(response.status, 200);
             assert.equal(response.headers.get('X-Stream-Window-Layout'), 'sparse');
@@ -459,6 +487,29 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         parts.push(restoreWindow(sourceBytes.subarray(start, end), reference, part, keep));
         next = end;
       }
+      // Revoke the source login while both selections still have valid
+      // tickets. Neither a range nor an indexed read may reuse cached media.
+      login = 'replacement-session';
+      for (const prior of selections) {
+        for (const denied of [await edge.dispatchFetch(prior.endpoint, fontRead),
+          await edge.dispatchFetch(prior.endpoint + prior.query, windowRead)]) {
+          assert.equal(denied.status, 401);
+          assert.equal(denied.headers.get('Content-Range'), null);
+          assert.equal(denied.headers.get('X-Stream-Window-Range'), null);
+          assert.equal(await denied.text(), '');
+        }
+      }
+      const stale = await requestTicket();
+      assert.equal(stale.status, 401);
+      assert.equal(await stale.text(), '');
+      const replacement = await authorize();
+      assert.deepEqual(playbackChecks, ['1', '1', '2', '2']);
+      const resumed = await edge.dispatchFetch(replacement + selections[1].query, windowRead);
+      assert.equal(resumed.status, 200);
+      assert.deepEqual(new Uint8Array(await resumed.arrayBuffer()), selections[1].bytes);
+      const resumedFont = await edge.dispatchFetch(replacement, fontRead);
+      assert.equal(resumedFont.status, 206);
+      assert.deepEqual(Buffer.from(await resumedFont.arrayBuffer()), font);
       if (next < sourceBytes.byteLength) parts.push(await fetchRaw(next, sourceBytes.byteLength));
       const stitched = concatUint8Arrays(parts, parts.reduce((size, part) => size + part.byteLength, 0));
       assert.equal(stitched.length, sourceBytes.length);
