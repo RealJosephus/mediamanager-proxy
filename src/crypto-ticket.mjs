@@ -1,6 +1,7 @@
 // @ts-check
 
 import { checkedTracks } from './track-selection.mjs';
+import { validWindowLength } from './matroska-elements.mjs';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -155,6 +156,23 @@ export async function unsealUpstreamHeaders(sealedBlob, sealingSecret) {
   return out;
 }
 
+/** @typedef {{start: number, end: number, method: 'GET' | 'HEAD', layout?: 'sparse', noRedirect?: true}} ProxyWindow */
+
+/** @param {'raw' | ProxyWindow | undefined} scope @param {number[] | undefined} tracks */
+function checkedScope(scope, tracks) {
+  if (scope === undefined || scope === 'raw' && tracks === undefined) return scope;
+  if (!scope || typeof scope !== 'object' || !tracks?.length
+    || !Number.isSafeInteger(scope.start) || scope.start < 0 || !Number.isSafeInteger(scope.end)
+    || !validWindowLength(scope.end - scope.start + 1)
+    || scope.method !== 'GET' && scope.method !== 'HEAD'
+    || scope.layout !== undefined && scope.layout !== 'sparse'
+    || scope.noRedirect !== undefined && scope.noRedirect !== true) {
+    throw new Error('Invalid proxy media scope.');
+  }
+  const { start, end, method, layout, noRedirect } = scope;
+  return { start, end, method, layout, noRedirect };
+}
+
 /**
  * @typedef {Object} ProxyTicketPayload
  * @property {string} url Upstream HTTP(S) media URL.
@@ -163,6 +181,7 @@ export async function unsealUpstreamHeaders(sealedBlob, sealingSecret) {
  * @property {string} [profileGrant] Current operator grant, recovered only from the sealed URL.
  * @property {string} [sealedHeaders] Optional AES-256-GCM sealed anti-hotlink headers.
  * @property {number[]} [keepTracks] Optional 1-based Matroska track numbers to retain.
+ * @property {'raw' | ProxyWindow} [mediaScope] Original bytes only or one immutable Cluster selection.
  * @property {'server-proxy' | 'redirect-proxy' | 'client-proxy'} [mode] Telemetry mode header value.
  * @property {string} [origin] Optional bound browser Origin restriction.
  */
@@ -182,8 +201,12 @@ export async function signProxyTicket(payload, signingSecret) {
     throw new Error('Proxy ticket requires a finite expiration timestamp.');
   }
   const key = await importHmacKey(signingSecret);
+  const scope = checkedScope(payload.mediaScope, payload.keepTracks);
   const canonical = {
-    v: 1,
+    // Older relays can still serve ordinary VFS ranges. They must reject a
+    // single-window grant instead of treating its tracks as mutable defaults.
+    v: typeof scope === 'object' ? 2 : 1,
+    ...(scope === undefined ? {} : { scope }),
     ...(payload.sealedUrl ? { su: payload.sealedUrl } : { url: payload.url }),
     exp: Math.floor(payload.exp),
     ...(payload.sealedHeaders ? { sh: payload.sealedHeaders } : {}),
@@ -218,7 +241,8 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
     throw new Error('Invalid proxy ticket signature.');
   }
   const decoded = JSON.parse(decoder.decode(fromBase64Url(bodyB64)));
-  if (!decoded || decoded.v !== 1 || typeof decoded.exp !== 'number') {
+  if (!decoded || typeof decoded.exp !== 'number'
+    || decoded.v !== (typeof decoded.scope === 'object' ? 2 : 1)) {
     throw new Error('Unsupported proxy ticket payload.');
   }
   if (!Number.isSafeInteger(decoded.exp) || decoded.exp <= nowEpochSeconds) {
@@ -227,12 +251,14 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
   const sealed = typeof decoded.su === 'string' ? await unsealUpstreamHeaders(decoded.su, sealingSecret) : undefined;
   const url = sealed ? sealed.url : decoded.url;
   if (typeof url !== 'string' || !/^https?:\/\//i.test(url)) throw new Error('Invalid ticket upstream URL.');
+  const keepTracks = decoded.kt === undefined ? undefined : checkedTracks(decoded.kt);
   return {
     url,
     exp: decoded.exp,
     profileGrant: sealed?.profileGrant,
     sealedHeaders: typeof decoded.sh === 'string' ? decoded.sh : undefined,
-    keepTracks: decoded.kt === undefined ? undefined : checkedTracks(decoded.kt),
+    keepTracks,
+    mediaScope: checkedScope(decoded.scope, keepTracks),
     mode: decoded.m === 'server-proxy' || decoded.m === 'redirect-proxy' || decoded.m === 'client-proxy' ? decoded.m : undefined,
     origin: typeof decoded.o === 'string' ? decoded.o : undefined,
   };
@@ -262,6 +288,7 @@ export function proxyMount(value) {
  *   sealUpstreamUrl?: boolean,
  *   profileGrant?: string,
  *   keepTracks?: number[],
+ *   mediaScope?: 'raw' | ProxyWindow,
  *   ttlSeconds?: number,
  *   nowEpochSeconds?: number,
  *   mode?: 'server-proxy' | 'redirect-proxy' | 'client-proxy',
@@ -286,11 +313,16 @@ export async function buildSignedProxyUrl(input) {
       url: input.upstreamUrl, ...(input.profileGrant ? { profileGrant: input.profileGrant } : {}),
     }, sealSecret) : undefined,
     keepTracks: input.keepTracks,
+    mediaScope: input.mediaScope,
     mode: input.mode ?? 'redirect-proxy',
     origin: input.origin,
   }, input.signingSecret);
 
   const target = new URL('stream', base);
   target.searchParams.set('ticket', ticket);
+  if (input.mediaScope && input.mediaScope !== 'raw') {
+    target.searchParams.set('window', `${input.mediaScope.start}-${input.mediaScope.end}`);
+    if (input.mediaScope.layout) target.searchParams.set('layout', input.mediaScope.layout);
+  }
   return target.href;
 }

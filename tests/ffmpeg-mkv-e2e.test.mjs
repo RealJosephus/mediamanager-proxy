@@ -377,7 +377,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       ])) {
         for (const token of ['denied', 'approved', 'denied', 'approved']) {
           const account = await buildSignedProxyUrl({ proxyBaseUrl, upstreamUrl: privateFile,
-            signingSecret: secret, sealUpstreamUrl: true, mode, upstreamHeaders: { Authorization: 'Bearer ' + token } });
+            signingSecret: secret, sealUpstreamUrl: true, mode, mediaScope: 'raw', upstreamHeaders: { Authorization: 'Bearer ' + token } });
           const response = await request(account, { headers: {
             Range: 'bytes=0-63', Origin: playerOrigin, Authorization: 'Bearer approved',
           } });
@@ -573,6 +573,25 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
           sourceBytes.set(size, start + 4);
         }
         const keep = index ? [1, 3, 4] : [1, 2, 4];
+        // A server can grant the relay just one exact read. Switch to a
+        // newly signed window when the user changes audio tracks.
+        if (index < 2) {
+          for (const [mode, read] of /** @type {const} */ ([
+            ['server-proxy', fetch], ['redirect-proxy', edge.dispatchFetch.bind(edge)],
+          ])) {
+            for (const method of /** @type {const} */ (['GET', 'HEAD'])) {
+              const fixed = await buildSignedProxyUrl({ proxyBaseUrl, upstreamUrl, mode, signingSecret: secret,
+                sealUpstreamUrl: true, ttlSeconds: 30, keepTracks: keep,
+                mediaScope: { start, end: end - 1, layout: 'sparse', method } });
+              assert.equal((await read(fixed + '&strip=0', { method })).status, 400);
+              const limited = await read(fixed, { ...windowRead, method });
+              assert.equal(limited.status, 200);
+              assert.equal(limited.headers.get('X-Stream-Keep-Tracks'), keep.join(','));
+              assert.equal(limited.headers.get('X-Stream-Source-ETag'), '"origin-mkv"');
+              assert.deepEqual(new Uint8Array(await limited.arrayBuffer()), method === 'HEAD' ? new Uint8Array() : reference);
+            }
+          }
+        }
         const compact = MatroskaClusterStripper.verifyWindow({ keepTracks: keep, windowLength: end - start, encodedLength: part.length });
         compact.push(part);
         compact.finish();

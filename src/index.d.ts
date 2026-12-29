@@ -52,6 +52,14 @@ export declare function stripMatroskaClusterBuffer(
 
 export type StreamStripTelemetryMode = 'server-proxy' | 'redirect-proxy' | 'client-proxy';
 
+export interface ProxyWindow {
+  start: number;
+  end: number;
+  method: 'GET' | 'HEAD';
+  layout?: 'sparse';
+  noRedirect?: true;
+}
+
 export interface ProxyTicketPayload {
   url: string;
   exp: number;
@@ -59,6 +67,7 @@ export interface ProxyTicketPayload {
   profileGrant?: string;
   sealedHeaders?: string;
   keepTracks?: number[];
+  mediaScope?: 'raw' | ProxyWindow;
   mode?: StreamStripTelemetryMode;
   origin?: string;
 }
@@ -83,6 +92,7 @@ export declare function buildSignedProxyUrl(input: {
   sealUpstreamUrl?: boolean;
   profileGrant?: string;
   keepTracks?: number[];
+  mediaScope?: 'raw' | ProxyWindow;
   ttlSeconds?: number;
   nowEpochSeconds?: number;
   mode?: StreamStripTelemetryMode;

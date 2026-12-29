@@ -21,6 +21,58 @@ import worker from '../src/worker.mjs';
 const SIGN_SECRET = 'test-signing-secret-32-chars-minimum!!';
 const SEAL_SECRET = 'test-sealing-secret-32-chars-minimum!!';
 
+test('server grants cannot change tracks, window, layout, method or turn into whole file reads', async () => {
+  const signed = {
+    proxyBaseUrl: 'https://proxy.example/edge', upstreamUrl: 'https://server.example/Playback/Matroska/Window',
+    signingSecret: SIGN_SECRET, sealingSecret: SEAL_SECRET, sealUpstreamUrl: true,
+    upstreamHeaders: { 'X-MediaManager-Window': 'private-grant' }, ttlSeconds: 30, nowEpochSeconds: 1000,
+  };
+  const selection = /** @type {const} */ ({ start: 17, end: 70, method: 'GET', layout: 'sparse', noRedirect: true });
+  const keepTracks = [1, 257];
+  await assert.rejects(buildSignedProxyUrl({ ...signed, mediaScope: 'raw', keepTracks }), /scope/);
+  await assert.rejects(buildSignedProxyUrl({ ...signed, mediaScope: selection }), /scope/);
+  for (const change of [{ start: -1 }, { start: 65 }, { end: 2 ** 53 }, { end: 2 ** 28 }]) {
+    await assert.rejects(buildSignedProxyUrl({ ...signed, keepTracks, mediaScope: { ...selection, ...change } }), /scope/);
+  }
+  const raw = await buildSignedProxyUrl({ ...signed, mediaScope: 'raw' });
+  const url = new URL(await buildSignedProxyUrl({ ...signed, keepTracks, mediaScope: selection }));
+  const ticket = url.searchParams.get('ticket');
+  assert.ok(ticket);
+  const body = new TextDecoder().decode(fromBase64Url(ticket.split('.')[0]));
+  assert.doesNotMatch(body, /private-grant|server\.example/u);
+  assert.equal(JSON.parse(body).v, 2);
+  const decoded = await verifyProxyTicket(ticket, SIGN_SECRET, 1029, SEAL_SECRET);
+  assert.deepEqual(decoded.keepTracks, keepTracks);
+  assert.deepEqual(decoded.mediaScope, selection);
+  await assert.rejects(verifyProxyTicket(ticket, SIGN_SECRET, 1030, SEAL_SECRET), /Expired/);
+  /** @type {(string | null)[][]} */
+  const reads = [];
+  const env = {
+    PROXY_SIGNING_SECRET: SIGN_SECRET, PROXY_SEALING_SECRET: SEAL_SECRET, nowEpochSeconds: () => 1010,
+    /** @type {typeof fetch} */
+    upstreamFetch: async (target, init) => {
+      const request = new Request(target, init);
+      reads.push([request.url, request.headers.get('Range'), request.headers.get('X-MediaManager-Window')]);
+      return Response.redirect('https://server.example/other');
+    },
+  };
+  const compact = new URL(url);
+  compact.searchParams.delete('layout');
+  for (const input of [
+    new Request(compact), new Request(url.href.replace('17-70', '17-80')),
+    new Request(url.href.replace('&window=17-70&layout=sparse', '')),
+    new Request(url, { method: 'HEAD' }), new Request(url, { headers: { Range: 'bytes=17-70' } }),
+    new Request(raw + '&window=17-70&keepTracks=1'),
+    ...[raw, url.href].flatMap(href => [new Request(href + '&strip=0'), new Request(href + '&strip=1'),
+      new Request(href + '&keepTracks=1,2'), new Request(href, { headers: { 'X-Stream-Strip-Tracks': '257' } })]),
+  ]) {
+    assert.equal((await worker.fetch(input, env)).status, 400);
+  }
+  assert.equal(reads.length, 0);
+  assert.equal((await worker.fetch(new Request(url), env)).status, 502);
+  assert.deepEqual(reads, [[signed.upstreamUrl, 'bytes=17-70', 'private-grant']]);
+});
+
 test('one-byte chunks keep full Matroska track numbers across ticket, query and header selections', async () => {
   const numbers = [257, 65540, 4294967295];
   assert.deepEqual(parseKeepTracksParam('257,65540,257,4294967295'), numbers);

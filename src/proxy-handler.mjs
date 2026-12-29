@@ -177,9 +177,9 @@ function allowedUpstream(url, env) {
 /**
  * Validate each redirect before fetching it and restrict sealed headers to their original origin.
  * @param {typeof fetch} fetchImpl @param {URL} initial @param {Pick<Request, 'method' | 'signal'>} request
- * @param {Headers} headers @param {ProxyEnv} env @param {boolean} profile
+ * @param {Headers} headers @param {ProxyEnv} env @param {boolean} noRedirect
  */
-async function fetchUpstream(fetchImpl, initial, request, headers, env, profile) {
+async function fetchUpstream(fetchImpl, initial, request, headers, env, noRedirect) {
   let url = initial, forward = headers;
   for (let hop = 0; hop <= 5; hop++) {
     // Cancelling a response reader can start an asynchronous drain. Stop that
@@ -200,7 +200,7 @@ async function fetchUpstream(fetchImpl, initial, request, headers, env, profile)
       throw new Error('The upstream transport followed an unverified redirect.');
     }
     const location = response.headers.get('Location');
-    if (profile || !location || ![301, 302, 303, 307, 308].includes(response.status))
+    if (noRedirect || !location || ![301, 302, 303, 307, 308].includes(response.status))
       return { response, transport, discard, storageOrigin: url.origin };
     discard();
     const next = new URL(location, url);
@@ -353,6 +353,13 @@ export function createProxyFetchHandler() {
     const strip = url.searchParams.get('strip');
     const effectiveKeepTracks = strip === '0' ? undefined : (overrideKeepTracks ?? ticket.keepTracks);
     const layout = url.searchParams.get('layout');
+    const scope = ticket.mediaScope;
+    if (scope && (override !== null || strip !== null || (scope === 'raw'
+      ? windowBounds !== null || layout !== null
+      : request.method !== scope.method || windowBounds?.start !== scope.start || windowBounds.end !== scope.end
+        || layout !== (scope.layout ?? null)))) {
+      return new Response('Selection outside the signed media scope.', { status: 400, headers: corsHeaders });
+    }
     // A window describes one transformed Cluster. Never reinterpret a malformed
     // selection as the ticket default, a raw range or a full-file download.
     if (['window', 'layout', 'keepTracks', 'strip'].some(key => url.searchParams.getAll(key).length > 1)
@@ -389,7 +396,7 @@ export function createProxyFetchHandler() {
     let upstream;
     try {
       upstream = await fetchUpstream(fetchImpl, upstreamUrl, { method: request.method, signal },
-        upstreamHeaders, env, !!ticket.profileGrant);
+        upstreamHeaders, env, !!ticket.profileGrant || typeof scope === 'object' && !!scope.noRedirect);
     } catch {
       return new Response('Upstream media origin unreachable.', { status: opening.signal.aborted ? 504 : 502, headers: corsHeaders });
     } finally { clearTimeout(timer); }
