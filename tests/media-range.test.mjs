@@ -115,6 +115,88 @@ test('a stream opening deadline spans redirects and discards a late storage resp
   assert.equal(reads, 2);
 });
 
+test('signed media stays private across origins and keeps only the requested range after leaving storage', async () => {
+  const secret = 'signed-redirect-signing-key', player = 'https://player.example';
+  const source = 'https://media.example/video', target = 'https://cdn.example/file';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: source, signingSecret: secret, sealUpstreamUrl: true, origin: player,
+    upstreamHeaders: { Cookie: 'sealed=session', Authorization: 'Bearer sealed', Referer: 'https://drive.example/',
+      'X-Account': 'sealed' } });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) {
+    /** @type {Request[]} */
+    const calls = [];
+    /** @type {import('../src/proxy-handler.mjs').ProxyEnv} */
+    const env = {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async (targetUrl, options) => {
+        const request = new Request(targetUrl, options);
+        calls.push(request);
+        if (calls.length === 1) return Response.redirect(source + '/start', 307);
+        if (calls.length === 2) return Response.redirect(target, 302);
+        if (calls.length === 3) return Response.redirect(source + '/end', 308);
+        return new Response(method === 'HEAD' ? null : 'abc', {
+          status: 206, headers: { 'Content-Range': 'bytes 1-3/6', ETag: '"v1"', 'Cache-Control': 'public, max-age=3600' },
+        });
+      },
+    };
+    const headers = { Origin: player, Range: 'bytes=1-3', 'If-Range': '"v1"', Cookie: 'player=session',
+      Authorization: 'Bearer player', 'X-Account': 'player' };
+    const ticket = new URL(address).searchParams.get('ticket');
+    for (const suffix of ['&ticket=' + ticket, '&ticket=', '&ticket=ambiguous']) {
+      const bad = await handle(new Request(address + suffix, { method, headers }), env);
+      assert.equal(bad.status, 400);
+      assert.equal(bad.headers.get('Cache-Control'), 'private, no-store');
+    }
+    const denied = await handle(new Request(address, { method, headers: { ...headers, Origin: 'https://other.example' } }), env);
+    assert.equal(denied.status, 403);
+    assert.equal(denied.headers.get('Cache-Control'), 'private, no-store');
+    assert.equal(denied.headers.get('Vary'), 'Origin');
+    assert.equal(denied.headers.has('Access-Control-Allow-Origin'), false);
+    assert.equal(calls.length, 0);
+    const response = await handle(new Request(address, { method, headers }), env);
+    assert.equal(response.status, 206);
+    assert.equal(response.headers.get('Cache-Control'), 'private, no-store');
+    assert.equal(response.headers.get('Vary'), 'Origin');
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), player);
+    assert.equal(await response.text(), method === 'HEAD' ? '' : 'abc');
+    assert.deepEqual(calls.map(request => request.url), [source, source + '/start', target, source + '/end']);
+    for (const [hop, request] of calls.entries()) {
+      assert.equal(request.method, method);
+      assert.equal(request.redirect, 'manual');
+      assert.equal(request.credentials, 'omit');
+      assert.equal(request.cache, 'no-store');
+      assert.equal(request.headers.get('Cookie'), hop < 2 ? 'sealed=session' : null);
+      assert.equal(request.headers.get('Authorization'), hop < 2 ? 'Bearer sealed' : null);
+      assert.equal(request.headers.get('Referer'), hop < 2 ? 'https://drive.example/' : null);
+      assert.equal(request.headers.get('X-Account'), hop < 2 ? 'sealed' : null);
+      assert.equal(request.headers.get('Range'), 'bytes=1-3');
+      assert.equal(request.headers.get('If-Range'), '"v1"');
+      assert.equal(request.headers.get('Accept-Encoding'), 'identity');
+    }
+  }
+});
+
+test('a transport that follows a redirect itself cannot supply unverified media', async () => {
+  const secret = 'signed-redirect-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  let releases = 0, aborted = 0;
+  const result = await createProxyFetchHandler()(new Request(address), {
+    PROXY_SIGNING_SECRET: secret,
+    upstreamFetch: async (target, options) => {
+      options?.signal?.addEventListener('abort', () => aborted++);
+      const response = new Response(new ReadableStream({ cancel() { releases++; } }), { headers: { ETag: '"wrong"' } });
+      return Object.defineProperty(response, 'redirected', { value: true });
+    },
+  });
+  assert.equal(result.status, 502);
+  assert.equal(result.headers.get('Cache-Control'), 'private, no-store');
+  assert.equal(result.headers.has('ETag'), false);
+  assert.equal(releases, 1);
+  assert.equal(aborted, 1);
+});
+
 test('a redirect and a rejected range abort only their own origin requests', { timeout: 5000 }, async t => {
   const secret = 'range-abort-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',

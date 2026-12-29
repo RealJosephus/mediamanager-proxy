@@ -165,8 +165,13 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       sourceBytes.subarray(fontOffset, last + 1), Buffer.from('\r\n--mkv--\r\n'),
     ]);
 
-    let activeInput = false, playbackChecks = 0;
+    let activeInput = false, playbackChecks = 0, privateReads = 0;
     const originServer = createServer((req, res) => {
+      if (req.url === '/private.mkv') {
+        privateReads++;
+        res.setHeader('Cache-Control', 'public, max-age=3600');
+        if (req.headers.authorization !== 'Bearer approved') { res.writeHead(404).end('private storage path'); return; }
+      }
       if (req.url?.startsWith('/api/')) {
         if (req.headers['x-emby-token'] !== 'viewer-session') { res.writeHead(401).end(); return; }
         if (req.url === '/api/Users/Me') {
@@ -267,6 +272,31 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       const edgeResponse = await edge.dispatchFetch(signedUrl);
       assert.equal(edgeResponse.status, 200);
       assert.deepEqual(new Uint8Array(await edgeResponse.arrayBuffer()), strippedBytes);
+      // The storage path and file extent alone cannot identify an account.
+      // Recheck both a cached-looking denial and a successful original read.
+      const privateFile = new URL('/private.mkv', upstreamUrl).href;
+      for (const [mode, request] of /** @type {const} */ ([
+        ['server-proxy', fetch], ['redirect-proxy', edge.dispatchFetch.bind(edge)],
+      ])) {
+        for (const token of ['denied', 'approved', 'denied', 'approved']) {
+          const account = await buildSignedProxyUrl({ proxyBaseUrl, upstreamUrl: privateFile,
+            signingSecret: secret, sealUpstreamUrl: true, mode, upstreamHeaders: { Authorization: 'Bearer ' + token } });
+          const response = await request(account, { headers: {
+            Range: 'bytes=0-63', Origin: playerOrigin, Authorization: 'Bearer approved',
+          } });
+          assert.equal(response.headers.get('Cache-Control'), 'private, no-store');
+          assert.equal(response.headers.get('Access-Control-Allow-Origin'), playerOrigin);
+          if (token === 'approved') {
+            assert.equal(response.status, 206);
+            assert.equal(response.headers.get('X-Stream-Strip-Mode'), mode);
+            assert.deepEqual(new Uint8Array(await response.arrayBuffer()), sourceBytes.subarray(0, 64));
+          } else {
+            assert.equal(response.status, 404);
+            assert.equal(await response.text(), '');
+          }
+        }
+      }
+      assert.equal(privateReads, 8);
       const edgeHead = await edge.dispatchFetch(signedUrl, { method: 'HEAD' });
       assert.equal(edgeHead.status, edgeResponse.status);
       assert.equal(edgeHead.headers.get('X-Stream-Raw-Bytes'), String(sourceBytes.byteLength));

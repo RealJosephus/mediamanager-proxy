@@ -119,6 +119,12 @@ function parseWindowBounds(raw) {
  * @property {() => number} [nowEpochSeconds] Optional clock injection for deterministic tests.
  */
 
+// Error responses can be cacheable too, including a storage 404 while a
+// recording is finishing. Keep them private even when no Origin was sent.
+function privateHeaders() {
+  return new Headers({ 'Cache-Control': 'private, no-store', Vary: 'Origin' });
+}
+
 /**
  * @param {Request} request
  * @param {ProxyEnv} env
@@ -128,7 +134,7 @@ function parseWindowBounds(raw) {
 function buildCorsHeaders(request, env, ticketBoundOrigin) {
   const reqOrigin = request.headers.get('Origin');
   const rawAllowed = (env.ALLOWED_ORIGINS ?? '*').trim();
-  const headers = new Headers();
+  const headers = privateHeaders();
   headers.set('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
   headers.set('Access-Control-Allow-Headers', 'Range, If-Range, X-Stream-Strip-Tracks');
   headers.set('Access-Control-Expose-Headers', EXPOSED_CORS_HEADERS);
@@ -138,13 +144,11 @@ function buildCorsHeaders(request, env, ticketBoundOrigin) {
     if (rawAllowed !== '*' && !rawAllowed.split(',').some(origin => origin.trim() === ticketBoundOrigin)) return null;
     if (reqOrigin && reqOrigin !== ticketBoundOrigin) return null;
     headers.set('Access-Control-Allow-Origin', ticketBoundOrigin);
-    headers.set('Vary', 'Origin');
     return headers;
   }
 
   if (rawAllowed === '*') {
     headers.set('Access-Control-Allow-Origin', reqOrigin ?? '*');
-    if (reqOrigin) headers.set('Vary', 'Origin');
     return headers;
   }
 
@@ -152,12 +156,10 @@ function buildCorsHeaders(request, env, ticketBoundOrigin) {
   if (reqOrigin) {
     if (!allowList.includes(reqOrigin)) return null;
     headers.set('Access-Control-Allow-Origin', reqOrigin);
-    headers.set('Vary', 'Origin');
     return headers;
   }
   if (allowList[0]) {
     headers.set('Access-Control-Allow-Origin', allowList[0]);
-    headers.set('Vary', 'Origin');
   }
   return headers;
 }
@@ -179,18 +181,20 @@ async function fetchUpstream(fetchImpl, initial, request, headers, allowPrivate,
     // Cancelling a response reader can start an asynchronous drain. Stop that
     // origin request too, without consuming the next hop's cancellation signal.
     const transport = new AbortController();
-    /** @type {RequestInit & { signal: AbortSignal; cf?: { cacheEverything: boolean } }} */
-    const options = { method: request.method, headers: forward, redirect: 'manual',
-      signal: AbortSignal.any([request.signal, transport.signal]) };
-    if (profile) {
-      options.credentials = 'omit';
-      options.cache = 'no-store';
-    } else options.cf = { cacheEverything: false };
-    const response = await fetchForRequest(fetchImpl, url.href, options);
+    // Two accounts can use the same origin URL with different sealed
+    // credentials. A cached representation cannot establish permission.
+    const response = await fetchForRequest(fetchImpl, url.href, {
+      method: request.method, headers: forward, redirect: 'manual', credentials: 'omit', cache: 'no-store',
+      signal: AbortSignal.any([request.signal, transport.signal]),
+    });
     const discard = () => {
       transport.abort();
       discardResponse(response);
     };
+    if (response.redirected) {
+      discard();
+      throw new Error('The upstream transport followed an unverified redirect.');
+    }
     const location = response.headers.get('Location');
     if (profile || !location || ![301, 302, 303, 307, 308].includes(response.status))
       return { response, transport, discard };
@@ -221,8 +225,8 @@ export function createProxyFetchHandler() {
     const url = new URL(request.url);
     const corsPreflight = buildCorsHeaders(request, env, undefined);
     if (url.pathname.endsWith('/' + issuerSuffix)) {
-      if (!env.CLIENT_PROXY_PROFILES || !env.CLIENT_PROXY_PUBLIC_URL) return new Response(null, { status: 404 });
-      if (!corsPreflight || !profileOriginAllowed(env, request.headers.get('Origin'))) return new Response(null, { status: 403 });
+      if (!env.CLIENT_PROXY_PROFILES || !env.CLIENT_PROXY_PUBLIC_URL) return new Response(null, { status: 404, headers: privateHeaders() });
+      if (!corsPreflight || !profileOriginAllowed(env, request.headers.get('Origin'))) return new Response(null, { status: 403, headers: privateHeaders() });
       corsPreflight.set('Access-Control-Allow-Methods', 'POST, OPTIONS');
       corsPreflight.set('Access-Control-Allow-Headers', 'Content-Type, X-Emby-Token');
       if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: corsPreflight });
@@ -239,33 +243,36 @@ export function createProxyFetchHandler() {
 
     if (request.method === 'OPTIONS') {
       if (!corsPreflight) {
-        return new Response('Forbidden Origin', { status: 403 });
+        return new Response('Forbidden Origin', { status: 403, headers: privateHeaders() });
       }
       return new Response(null, { status: 204, headers: corsPreflight });
     }
 
     const health = url.pathname.endsWith('/health');
     if (health && !url.searchParams.has('ticket')) {
-      const headers = corsPreflight ?? new Headers();
+      const headers = corsPreflight ?? privateHeaders();
       headers.set('Content-Type', 'application/json; charset=utf-8');
       headers.set('Cache-Control', 'no-store');
       return new Response(JSON.stringify({ status: 'ok', runtime: 'wintercg' }), { status: 200, headers });
     }
 
     if (request.method !== 'GET' && request.method !== 'HEAD') {
-      const headers = corsPreflight ?? new Headers();
+      const headers = corsPreflight ?? privateHeaders();
       headers.set('Allow', 'GET, HEAD, OPTIONS');
       return new Response('Method Not Allowed', { status: 405, headers });
     }
 
     const signingSecret = env?.PROXY_SIGNING_SECRET;
     if (!signingSecret || signingSecret.length < 16) {
-      return new Response('Proxy signing secret is not configured.', { status: 500 });
+      return new Response('Proxy signing secret is not configured.', { status: 500, headers: privateHeaders() });
     }
 
     const rawTicket = url.searchParams.get('ticket') ?? '';
     if (!rawTicket) {
-      return new Response('Missing signed ticket.', { status: 401, headers: corsPreflight ?? undefined });
+      return new Response('Missing signed ticket.', { status: 401, headers: corsPreflight ?? privateHeaders() });
+    }
+    if (url.searchParams.getAll('ticket').length !== 1) {
+      return new Response('Ambiguous signed ticket.', { status: 400, headers: corsPreflight ?? privateHeaders() });
     }
 
     let ticket;
@@ -274,7 +281,7 @@ export function createProxyFetchHandler() {
       ticket = await verifyProxyTicket(rawTicket, signingSecret, now, env.PROXY_SEALING_SECRET || signingSecret);
     } catch (error) {
       const msg = error instanceof Error && error.name === 'Error' ? error.message : 'Invalid ticket.';
-      return new Response(msg, { status: 401, headers: corsPreflight ?? undefined });
+      return new Response(msg, { status: 401, headers: corsPreflight ?? privateHeaders() });
     }
 
     // Delivery checks use the same signed and sealed tickets as media, with a
@@ -289,7 +296,7 @@ export function createProxyFetchHandler() {
 
     const corsHeaders = buildCorsHeaders(request, env, ticket.origin);
     if (!corsHeaders) {
-      return new Response('Origin rejected by proxy policy.', { status: 403 });
+      return new Response('Origin rejected by proxy policy.', { status: 403, headers: privateHeaders() });
     }
     if (ticket.profileGrant && !profileTicketAllowed(request, env, ticket)) {
       return new Response(null, { status: 403, headers: corsHeaders });
@@ -392,7 +399,6 @@ export function createProxyFetchHandler() {
     }
 
     const stripMode = ticket.mode ?? 'redirect-proxy';
-    outHeaders.set('Cache-Control', 'private, no-store');
     outHeaders.set('X-Stream-Strip-Mode', stripMode);
     // Date and Last-Modified describe the same origin clock. A later relay
     // clock could make a recent edit look old enough for an If-Range retry.

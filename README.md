@@ -74,6 +74,8 @@ The proxy allows ten seconds for media response headers across all redirects. A 
 
 Each redirect ends the previous origin request before starting the next one. Cancelling a response body, rejecting an invalid range or failing a media read aborts the underlying fetch even if the player keeps its connection open. Cleanup of one request never blocks the next seek.
 
+Use one `ticket` per URL. The proxy requests uncached media on every hop and sends only ticket-supplied storage credentials. After a redirect leaves the storage origin, only the range, its validator and identity encoding continue along the chain, even if a later hop returns to that origin. Success and error responses both prohibit caching so accounts can safely share a storage path.
+
 Raw responses preserve a valid HTTP `Date` from the final source. This lets a client compare `Last-Modified` with the source clock before deciding whether a date is suitable for resuming a file. Transformed responses have their own generation time.
 
 A raw request for multiple byte ranges can return a multipart response or a single contiguous span. For a single span, the proxy uses the original file length to resolve suffixes and clip ranges at EOF. The span must cover every requested byte still available and contain no gaps between the ranges. When all ranges start beyond EOF, the proxy preserves the verified file length on HTTP 416 and discards the origin's error page. Profile tickets still require one bounded range per read.
