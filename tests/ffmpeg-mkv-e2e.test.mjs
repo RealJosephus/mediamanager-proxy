@@ -9,33 +9,96 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { promisify } from 'node:util';
 import { Miniflare } from 'miniflare';
-import { buildSignedProxyUrl, concatUint8Arrays } from '../src/index.mjs';
+import { buildSignedProxyUrl, concatUint8Arrays, MatroskaClusterStripper } from '../src/index.mjs';
 import { workerManifestModules } from './worker-modules.mjs';
 import { createNodeProxyServer } from '../src/node-server.mjs';
 
 const execFileAsync = promisify(execFile);
 
-/**
- * Locate the complete Cluster elements in the generated Matroska fixture.
- * @param {Uint8Array} bytes
- */
-function findClusterWindows(bytes) {
-  const windows = [];
-  // The muxer records a known Cluster length. Leave metadata between Clusters in the raw representation.
-  for (let start = 0; start <= bytes.byteLength - 5; start++) {
-    if (bytes[start] !== 0x1f || bytes[start + 1] !== 0x43 || bytes[start + 2] !== 0xb6 || bytes[start + 3] !== 0x75) continue;
-    const first = bytes[start + 4];
-    let mask = 128, width = 1;
-    while (mask && (first & mask) === 0) { mask >>= 1; width++; }
-    assert.ok(mask && width <= 5 && start + 4 + width <= bytes.byteLength, 'Expected a finite FFmpeg Cluster size');
-    let length = first & (mask - 1);
-    for (let index = 1; index < width; index++) length = length * 256 + bytes[start + 4 + index];
-    const end = start + 4 + width + length;
-    assert.ok(end <= bytes.byteLength, 'The fixture Cluster must fit in the file');
-    windows.push({ start, end, width });
-    start = end - 1;
+/** Walk finite FFmpeg elements independently of the streaming parser.
+ * A Cluster signature inside an attachment or frame is ordinary data.
+ * @param {Uint8Array} bytes */
+function* elements(bytes, start = 0, limit = bytes.length) {
+  while (start < limit) {
+    const idWidth = Math.clz32(bytes[start]) - 23;
+    assert.ok(idWidth >= 1 && idWidth <= 4 && start + idWidth < limit);
+    let id = 0;
+    for (let i = 0; i < idWidth; i++) id = id * 256 + bytes[start + i];
+    const size = start + idWidth;
+    const width = Math.clz32(bytes[size]) - 23;
+    assert.ok(width >= 1 && width <= 8 && size + width <= limit);
+    let length = bytes[size] & (255 >> width);
+    for (let i = 1; i < width; i++) length = length * 256 + bytes[size + i];
+    const payload = size + width, end = payload + length;
+    assert.ok(length < 2 ** (7 * width) - 1 && end <= limit);
+    yield { id, start, payload, end, width };
+    start = end;
   }
+}
+
+/** @param {Uint8Array} bytes */
+function findClusterWindows(bytes) {
+  const segments = [...elements(bytes)].filter(element => element.id === 0x18538067);
+  assert.equal(segments.length, 1);
+  const { payload, end } = segments[0];
+  const children = [...elements(bytes, payload, end)];
+  const windows = children.filter(element => element.id === 0x1f43b675);
+  const cues = children.find(element => element.id === 0x1c53bb6b);
+  assert.ok(cues);
+  const indexed = new Set();
+  for (const point of elements(bytes, cues.payload, cues.end)) {
+    if (point.id !== 0xbb) continue;
+    for (const position of elements(bytes, point.payload, point.end)) {
+      if (position.id !== 0xb7) continue;
+      const field = [...elements(bytes, position.payload, position.end)].find(element => element.id === 0xf1);
+      assert.ok(field);
+      const start = payload + bytes.subarray(field.payload, field.end).reduce((sum, byte) => sum * 256 + byte, 0);
+      assert.ok(windows.some(window => window.start === start), 'CueClusterPosition must land on an actual Cluster');
+      indexed.add(start);
+    }
+  }
+  assert.ok(indexed.size >= 2, 'The fixture must exercise indexed seeks');
   return windows;
+}
+
+/** Restore source coordinates as the client would. A real demuxer must
+ * be able to seek with the original Segment size, Cues and relative offsets.
+ * @param {Uint8Array} original @param {Uint8Array} sparse @param {Uint8Array} compact @param {number[]} keepTracks */
+function restoreWindow(original, sparse, compact, keepTracks) {
+  const verifier = MatroskaClusterStripper.verifyWindow({
+    keepTracks, windowLength: original.length, preserveOffsets: true, encodedLength: sparse.length,
+  });
+  for (let at = 0; at < sparse.length; at += 1237) verifier.push(sparse.subarray(at, at + 1237));
+  verifier.finish();
+  const window = new Uint8Array(original.length);
+  const [cluster] = elements(original);
+  let at = cluster.payload, compactAt = 12;
+  window.set(original.subarray(0, at));
+  assert.deepEqual([...sparse.subarray(0, 12)], [0x1f, 0x43, 0xb6, 0x75, 1, 255, 255, 255, 255, 255, 255, 255]);
+  for (const { id, start, payload, end } of elements(sparse, 12)) {
+    if (id !== 0xec) {
+      const retained = sparse.subarray(start, end);
+      assert.deepEqual(retained, original.subarray(at, at + retained.length));
+      assert.deepEqual(retained, compact.subarray(compactAt, compactAt + retained.length));
+      window.set(retained, at);
+      at += retained.length;
+      compactAt += retained.length;
+      continue;
+    }
+    assert.equal(end - start, 6);
+    const length = new DataView(sparse.buffer, sparse.byteOffset + payload, 4).getUint32(0);
+    assert.ok(length >= 2 && length <= window.length - at);
+    let width = 1;
+    while (length - width - 1 >= 2 ** (7 * width) - 1) width++;
+    let size = length - width - 1;
+    window[at] = 0xec;
+    for (let i = width; i > 0; --i) { window[at + i] = size & 255; size >>>= 8; }
+    window[at + 1] |= 1 << (8 - width);
+    at += length;
+  }
+  assert.equal(at, original.length);
+  assert.equal(compactAt, compact.length);
+  return window;
 }
 
 test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via ffprobe and ffmpeg CRC verification', async () => {
@@ -49,7 +112,8 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
   try {
     // Font payloads are opaque to the proxy. Include block-like bytes to make
     // accidental parsing or filtering inside FileData observable.
-    const font = Buffer.concat([Buffer.from('subset-fixture'), Buffer.alloc(65536, 0xa3), Buffer.from([0xa0, 0x84, 0x83, 0, 0, 0])]);
+    const font = Buffer.concat([Buffer.from('subset-fixture'), Buffer.alloc(65536, 0xa3),
+      Buffer.from([0xa0, 0x84, 0x83, 0, 0, 0, 0x1f, 0x43, 0xb6, 0x75, 0x83, 0xe7, 0x81, 0])]);
     await writeFile(attachment, font);
     await writeFile(
       subsSrt,
@@ -92,6 +156,14 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
     const fontOffset = Buffer.from(sourceBytes).indexOf(font);
     assert.ok(fontOffset > 0);
     assert.ok(sourceBytes.byteLength > 200_000, 'Expected bulky multi-track Matroska fixture');
+    const last = fontOffset + font.length - 1;
+    const combinedRange = 'bytes=0-63,' + fontOffset + '-' + last;
+    const combined = Buffer.concat([
+      Buffer.from('--mkv\r\nContent-Range: bytes 0-63/' + sourceBytes.length + '\r\n\r\n'),
+      sourceBytes.subarray(0, 64),
+      Buffer.from('\r\n--mkv\r\nContent-Range: bytes ' + fontOffset + '-' + last + '/' + sourceBytes.length + '\r\n\r\n'),
+      sourceBytes.subarray(fontOffset, last + 1), Buffer.from('\r\n--mkv--\r\n'),
+    ]);
 
     const originServer = createServer((req, res) => {
       if (req.url?.startsWith('/api/')) {
@@ -112,6 +184,11 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       res.setHeader('Accept-Ranges', 'bytes');
       res.setHeader('Content-Type', 'video/x-matroska');
       res.setHeader('ETag', '"origin-mkv"');
+      if (range === combinedRange) {
+        res.writeHead(206, { 'Content-Type': 'multipart/byteranges; boundary=mkv', 'Content-Length': combined.length });
+        res.end(req.method === 'HEAD' ? undefined : combined);
+        return;
+      }
       if (range) {
         const m = /^bytes=(\d+)-(\d*)$/.exec(range);
         if (m) {
@@ -256,8 +333,19 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       const approval = /** @type {{endpoint: string, audioStreamIndices: number[]}} */ (await issued.json());
       assert.deepEqual(approval.audioStreamIndices, audioStreamIndices);
       const { endpoint } = approval;
-      const last = fontOffset + font.length - 1;
       const fontRead = { headers: { Origin: playerOrigin, Range: `bytes=${fontOffset}-${last}`, 'If-Range': '"origin-mkv"' } };
+      const combinedRead = { headers: { ...fontRead.headers, Range: combinedRange } };
+      for (const response of [await fetch(signedUrl, combinedRead), await edge.dispatchFetch(signedUrl, combinedRead)]) {
+        assert.equal(response.status, 206);
+        assert.equal(response.headers.get('Content-Type'), 'multipart/byteranges; boundary=mkv');
+        assert.equal(response.headers.get('Content-Length'), String(combined.length));
+        assert.equal(response.headers.get('Content-Range'), null);
+        assert.equal(response.headers.get('X-Stream-Stripped-Bytes'), '0');
+        assert.deepEqual(Buffer.from(await response.arrayBuffer()), combined);
+      }
+      const unbounded = await edge.dispatchFetch(endpoint, combinedRead);
+      assert.equal(unbounded.status, 400, 'A delegated profile accepts only one bounded range per read');
+      await unbounded.arrayBuffer();
       for (const response of [await fetch(signedUrl, fontRead), await edge.dispatchFetch(endpoint, fontRead)]) {
         assert.equal(response.status, 206);
         assert.equal(response.headers.get('Content-Range'), `bytes ${fontOffset}-${last}/${sourceBytes.length}`);
@@ -321,11 +409,16 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
         } finally {
           sourceBytes.set(size, start + 4);
         }
-        parts.push(part);
+        const keep = index ? [1, 3, 4] : [1, 2, 4];
+        const compact = MatroskaClusterStripper.verifyWindow({ keepTracks: keep, windowLength: end - start, encodedLength: part.length });
+        compact.push(part);
+        compact.finish();
+        parts.push(restoreWindow(sourceBytes.subarray(start, end), reference, part, keep));
         next = end;
       }
       if (next < sourceBytes.byteLength) parts.push(await fetchRaw(next, sourceBytes.byteLength));
       const stitched = concatUint8Arrays(parts, parts.reduce((size, part) => size + part.byteLength, 0));
+      assert.equal(stitched.length, sourceBytes.length);
       assert.ok(Buffer.from(stitched).includes(font), 'Changing audio tracks must preserve attachments');
       await writeFile(switchedMkv, stitched);
 
@@ -348,6 +441,29 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       assert.equal(Number(switchedParsed.streams[0].nb_read_packets), 96);
       assert.ok(Number(switchedParsed.streams[1].nb_read_packets) > 0, 'Track 2 active in first Cluster window');
       assert.ok(Number(switchedParsed.streams[2].nb_read_packets) > 0, 'Track 3 active after mid-stream hot-switch');
+
+      /** @param {string} path */
+      async function packets(path) {
+        const probe = await execFileAsync('ffprobe', ['-v', 'error', '-show_packets', '-show_data_hash', 'sha256',
+          '-show_entries', 'packet=stream_index,pts,pos,size,data_hash', '-of', 'json', path]);
+        return /** @type {{stream_index: number, pts: number, pos: string, size: string, data_hash: string}[]} */ (JSON.parse(probe.stdout).packets);
+      }
+      const originalPackets = await packets(sourceMkv);
+      assert.ok(originalPackets.length > 96);
+      for (const packet of originalPackets) {
+        assert.ok(Number.isSafeInteger(Number(packet.pos)));
+        assert.match(packet.data_hash, /^SHA256:[\da-f]{64}$/iu);
+      }
+      assert.deepEqual(await packets(switchedMkv), originalPackets.filter(packet =>
+        packet.stream_index !== (Number(packet.pos) < windows[0].end ? 2 : 1)));
+      for (const position of ['2.125', '0.125']) {
+        /** @param {string} path */
+        const video = async path => (await execFileAsync('ffmpeg', ['-v', 'error', '-ss', position, '-i', path,
+          '-map', '0:v:0', '-frames:v', '8', '-threads:v', '1', '-pix_fmt', 'yuv420p', '-f', 'rawvideo', '-'], { encoding: 'buffer' })).stdout;
+        const expected = await video(sourceMkv);
+        assert.equal(expected.length, 160 * 90 * 3 / 2 * 8);
+        assert.deepEqual(await video(switchedMkv), expected);
+      }
     } finally {
       await edge?.dispose();
       await new Promise(resolve => proxyServer.close(() => resolve(undefined)));
