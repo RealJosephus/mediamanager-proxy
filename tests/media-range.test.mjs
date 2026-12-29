@@ -557,13 +557,54 @@ test('raw reads normalize a decimal zero and expose representation metadata acro
   }
 });
 
+test('even a HEAD window needs room for a Cluster and its Timestamp before opening storage', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  const minimum = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x82, 0xe7, 0x80);
+  for (const method of ['GET', 'HEAD']) for (const preserveOffsets of [false, true]) {
+    for (const size of [5, 6, 7]) {
+      let opened = 0;
+      const url = address + '&window=70-' + (69 + size) + (preserveOffsets ? '&layout=sparse' : '');
+      const result = await handle(new Request(url, { method }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => {
+          opened++;
+          return new Response(method === 'HEAD' ? null : minimum, { status: 206, headers: { 'Content-Range': 'bytes 70-76/100' } });
+        },
+      });
+      const options = { keepTracks: [1], windowLength: size, preserveOffsets };
+      if (size < 7) {
+        assert.equal(result.status, 400);
+        assert.equal(opened, 0);
+        assert.throws(() => relay.createMatroskaStripStream(options), /Cluster length/);
+        assert.throws(() => relay.MatroskaClusterStripper.verifyWindow(options), /Cluster length/);
+        continue;
+      }
+      assert.equal(opened, 1);
+      assert.equal(result.status, 200);
+      assert.equal(result.headers.get('X-Stream-Raw-Bytes'), '7');
+      if (method === 'HEAD') assert.equal(result.body, null);
+      else {
+        const body = new Uint8Array(await result.arrayBuffer());
+        assert.deepEqual(body.slice(12), minimum.slice(5));
+        const verifier = relay.MatroskaClusterStripper.verifyWindow(options);
+        verifier.push(body);
+        verifier.finish();
+      }
+    }
+  }
+});
+
 test('raw reads and filtering reject transformed media and ambiguous origin versions before streaming', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
     upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
   const handle = createProxyFetchHandler();
   for (const method of ['GET', 'HEAD']) for (const mode of ['file', 'range', 'window']) {
-    const request = new Request(address + (mode === 'window' ? '&window=0-4' : ''), {
+    const size = mode === 'window' ? 7 : 5;
+    const request = new Request(address + (mode === 'window' ? '&window=0-6' : ''), {
       method, headers: mode === 'range' ? { Range: 'bytes=0-4' } : {},
     });
     for (const [name, value] of [['X-Stream-Source-ETag', '"old"'], ['X-Stream-Raw-Bytes', '5'],
@@ -574,8 +615,8 @@ test('raw reads and filtering reject transformed media and ambiguous origin vers
       const result = await handle(request, {
         PROXY_SIGNING_SECRET: secret,
         upstreamFetch: async () => new Response(new ReadableStream({ cancel() { cancelled = true; } }), {
-          status: mode === 'file' ? 200 : 206, headers: { [name]: value, 'Content-Length': '5',
-            ...(mode === 'file' ? {} : { 'Content-Range': 'bytes 0-4/5' }) },
+          status: mode === 'file' ? 200 : 206, headers: { [name]: value, 'Content-Length': String(size),
+            ...(mode === 'file' ? {} : { 'Content-Range': 'bytes 0-' + (size - 1) + '/' + size }) },
         }),
       });
       assert.equal(result.status, 502);

@@ -49,6 +49,12 @@ export const STALE_SEGMENT_FIELDS = new Set([ID_SEEK_HEAD, ID_CUES, ID_CRC32]);
 
 const maxSparseGaps = 16384;
 
+/** Four Cluster ID bytes, a size VINT and at least a two-byte Timestamp.
+ * @param {number} length */
+export function validWindowLength(length) {
+  return Number.isSafeInteger(length) && length >= 7 && length <= 128 * 1024 * 1024;
+}
+
 /** Indexed windows must fit the decoder's validation and offset tables.
  * Charge the transmitted representation, not the media being removed. */
 export class WindowBudget {
@@ -71,6 +77,7 @@ export class WindowBudget {
  * 5–12 byte Cluster header. Never infer its width from the replacement. */
 export class WindowCoverage {
   #remaining;
+  #minHeader = 5;
   #sparse;
   #started = false;
   #gapBytes = 0;
@@ -78,15 +85,19 @@ export class WindowCoverage {
 
   /** @param {number} sourceLength @param {boolean} sparse @param {number} [encodedLength] */
   constructor(sourceLength, sparse, encodedLength) {
-    if (!Number.isSafeInteger(sourceLength) || sourceLength < 5 || sourceLength > 128 * 1024 * 1024) {
-      throw Error('Invalid Cluster length.');
+    if (!validWindowLength(sourceLength)) throw Error('Invalid Cluster length.');
+    // Compact windows require a finite source. An all-ones size is the
+    // unknown-length marker, so its payload needs another VINT byte. Sparse
+    // windows also support unknown lengths with any size field width.
+    if (!sparse) {
+      while (sourceLength - this.#minHeader >= 2 ** (7 * (this.#minHeader - 4)) - 1) this.#minHeader++;
     }
-    // Both representations require at least a five-byte Cluster header
-    // and a two-byte Timestamp. Each offset record can add at most four
-    // bytes, and never replaces the Timestamp.
-    const gaps = sparse ? Math.min(maxSparseGaps, Math.floor((sourceLength - 7) / 2)) : 0;
+    // A replacement header occupies up to twelve bytes. Each offset record
+    // can add at most four bytes and never replaces the Timestamp.
+    const payload = sourceLength - this.#minHeader;
+    const gaps = sparse ? Math.min(maxSparseGaps, Math.floor((payload - 2) / 2)) : 0;
     if (encodedLength !== undefined && (!Number.isSafeInteger(encodedLength) || encodedLength < 7
-      || sourceLength < 7 || encodedLength > sourceLength + 7 + gaps * 4)) {
+      || encodedLength > 12 + payload + gaps * 4)) {
       throw Error('Invalid encoded Cluster length.');
     }
     this.#remaining = sourceLength;
@@ -115,7 +126,7 @@ export class WindowCoverage {
   /** @param {number} length */
   #advance(length) {
     this.#remaining -= length;
-    if (this.#remaining < 5) throw Error('Filtered Cluster exceeded its source window.');
+    if (this.#remaining < this.#minHeader) throw Error('Filtered Cluster exceeded its source window.');
   }
 
   /** @param {Uint8Array} bytes @param {number} offset @param {number} end */

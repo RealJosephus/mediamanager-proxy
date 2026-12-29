@@ -3,6 +3,7 @@
 import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
   isByteRangeEnvelope, mediaModificationDate, mediaRangeLength, mediaResponseBody, singleByteRange } from './media-range.mjs';
 import { stripMatroskaBody } from './ebml-strip.mjs';
+import { validWindowLength } from './matroska-elements.mjs';
 import { maxSelection, trackNumber } from './track-selection.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
@@ -99,7 +100,7 @@ function parseWindowBounds(raw) {
   if (!match) throw new Error('Invalid window parameter; expected start-end.');
   const start = Number(match[1]);
   const end = Number(match[2]);
-  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start || end - start >= 128 * 1024 * 1024) {
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || !validWindowLength(end - start + 1)) {
     throw new Error('Invalid window byte bounds.');
   }
   return { start, end };
@@ -348,7 +349,7 @@ export function createProxyFetchHandler() {
       || override !== null && !overrideKeepTracks
       || strip !== null && strip !== '0' && strip !== '1'
       || layout !== null && (layout !== 'sparse' || !windowBounds)
-      || windowBounds && (clientRange !== null || !effectiveKeepTracks?.length || windowBounds.end - windowBounds.start < 4)) {
+      || windowBounds && (clientRange !== null || !effectiveKeepTracks?.length)) {
       return new Response('Invalid Cluster selection.', { status: 400, headers: corsHeaders });
     }
     let bounds = windowBounds;

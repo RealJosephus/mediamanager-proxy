@@ -133,6 +133,42 @@ test('a BlockGroup has one exact duration before or after its Block, including a
   }
 });
 
+test('a compact relay reserves enough bytes to encode the original finite Cluster size', () => {
+  for (const width of [1, 2, 3]) {
+    const marker = 2 ** (7 * width) - 1;
+    for (const size of [marker - 1, marker]) {
+      const finite = makeCluster(0, [makeSimpleBlock(1, 0, size - 9 - width, 77)]);
+      const header = 4 + width + Number(size === marker);
+      assert.equal(finite.length, header + size);
+      const { output } = stripMatroskaClusterBuffer(finite, [1], { preserveOffsets: false });
+      assert.equal(output.length, 12 + size);
+      /** @param {number} windowLength @param {boolean} preserveOffsets @param {number} [encodedLength] */
+      const verify = (windowLength, preserveOffsets, encodedLength) => {
+        const relay = MatroskaClusterStripper.verifyWindow({ keepTracks: [1], windowLength, preserveOffsets, encodedLength });
+        for (let at = 0; at < output.length;) {
+          const end = at + (at < 32 ? 1 : 4096);
+          relay.push(output.subarray(at, end));
+          at = end;
+        }
+        relay.finish();
+      };
+      verify(finite.length, false, output.length);
+      if (size === marker) {
+        // A shorter source header could only have used an unknown size.
+        // Only a sparse window can establish its end in that case.
+        const live = new Uint8Array(finite.length - 1).fill(255);
+        live.set(finite.subarray(0, 4));
+        live[4] = 255 >>> (width - 1);
+        live.set(finite.subarray(header), 4 + width);
+        assert.deepEqual(stripMatroskaClusterBuffer(live, [1], { preserveOffsets: true }).output, output);
+        verify(live.length, true, output.length);
+        assert.throws(() => verify(live.length, false, output.length), /encoded Cluster length/);
+        assert.throws(() => verify(live.length, false), /exceeded its source window/);
+      }
+    }
+  }
+});
+
 test('a relay rejects impossible declared lengths before reading a window and checks the exact end', () => {
   const input = Uint8Array.of(0x1f, 0x43, 0xb6, 0x75, 0x84, 0xe7, 0x80, 0xec, 0x80);
   for (const preserveOffsets of [true, false]) {

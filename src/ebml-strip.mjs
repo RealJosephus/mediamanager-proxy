@@ -4,7 +4,8 @@ import {
   ID_SEGMENT, ID_CLUSTER, ID_CLUSTER_TIMESTAMP, ID_CLUSTER_SILENT_TRACKS, ID_CLUSTER_POSITION,
   ID_CLUSTER_PREV_SIZE, ID_BLOCK_GROUP, ID_BLOCK, ID_BLOCK_DURATION, ID_BLOCK_VIRTUAL, ID_ENCRYPTED_BLOCK,
   ID_CRC32, ID_VOID, CLUSTER_CHILDREN, segmentHeader, clusterHeader, TOP_LEVEL_4BYTE_IDS,
-  BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, WindowBudget, WindowCoverage, STALE_SEGMENT_FIELDS,
+  BlockLace, readElementHeader, Prefix, concatUint8Arrays, sourceSpans, SegmentBounds, validWindowLength, WindowBudget,
+  WindowCoverage, STALE_SEGMENT_FIELDS,
 } from './matroska-elements.mjs';
 import { checkedTrackSet } from './track-selection.mjs';
 import { transformMediaBody } from './media-range.mjs';
@@ -58,9 +59,7 @@ export class MatroskaClusterStripper {
    * @param {boolean} [preserveOffsets]
    */
   constructor(keepTracks, windowLength, preserveOffsets = windowLength !== undefined) {
-    if (windowLength !== undefined && (!Number.isSafeInteger(windowLength) || windowLength < 5 || windowLength > 128 * 1024 * 1024)) {
-      throw Error('Invalid Cluster length.');
-    }
+    if (windowLength !== undefined && !validWindowLength(windowLength)) throw Error('Invalid Cluster length.');
     if (preserveOffsets && windowLength === undefined) throw Error('Sparse output requires a Cluster window.');
     this.#windowLength = windowLength;
     if (windowLength !== undefined) this.#budget = new WindowBudget();
