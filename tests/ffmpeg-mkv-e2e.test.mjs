@@ -2,6 +2,7 @@
 
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
+import { createReadStream } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
@@ -99,6 +100,97 @@ function restoreWindow(original, sparse, compact, keepTracks) {
   assert.equal(at, original.length);
   assert.equal(compactAt, compact.length);
   return window;
+}
+
+/** Both editions have the original byte coordinates but different packets.
+ * The player sees only the relay, even when the VFS sends it to another host.
+ * @param {Miniflare} worker @param {string} proxyBaseUrl @param {string} signingSecret
+ * @param {string} original @param {string} switched @param {Uint8Array} bytes @param {Uint8Array} replaced
+ * @param {{start:number, end:number}} first */
+async function checkStorageRedirects(worker, proxyBaseUrl, signingSecret, original, switched, bytes, replaced, first) {
+  /** @type {import('node:http').Server[]} */
+  const servers = [];
+  /** @param {import('node:http').RequestListener} serve */
+  async function listen(serve) {
+    const server = createServer(serve);
+    servers.push(server);
+    await new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve(undefined)));
+    const address = server.address();
+    assert.ok(address && typeof address === 'object');
+    return 'http://127.0.0.1:' + address.port;
+  }
+  try {
+    /** @type {string[]} */
+    const origins = [];
+    for (const file of [original, switched]) {
+      origins.push(await listen((req, res) => {
+        const range = /^bytes=(\d+)-(\d+)$/u.exec(req.headers.range ?? '');
+        if (req.headers.authorization || !req.url?.includes('?signed=one%2Btwo&signed=') || !range) {
+          res.writeHead(403).end(); return;
+        }
+        // The relay must never expose or accept the origin's own marker.
+        res.setHeader('X-Stream-Storage-Origin', 'untrusted');
+        const start = Number(range[1]), end = Number(range[2]);
+        if (start >= bytes.length) {
+          res.writeHead(416, { 'Content-Range': 'bytes */' + bytes.length }).end(); return;
+        }
+        res.writeHead(206, { 'Content-Range': 'bytes ' + start + '-' + end + '/' + bytes.length,
+          'Content-Type': 'video/x-matroska', 'Content-Length': end - start + 1 });
+        if (req.method === 'HEAD') res.end();
+        else createReadStream(file, { start, end }).pipe(res);
+      }));
+    }
+    let active = 0, rotation = 0;
+    const gateway = await listen((req, res) => {
+      if (req.headers.authorization !== 'Bearer storage') { res.writeHead(403).end(); return; }
+      res.writeHead(307, { Location: origins[active] + '/file-' + ++rotation + '.mkv?signed=one%2Btwo&signed=' + rotation }).end();
+    });
+    const { start, end } = first;
+    const span = start + '-' + (end - 1);
+    const originalCluster = bytes.subarray(start, end), swappedCluster = replaced.subarray(start, end);
+    assert.notDeepEqual(originalCluster, swappedCluster);
+    /** @type {string | null} */
+    let pinned = null;
+    for (const [mode, request] of /** @type {const} */ ([
+      ['server-proxy', fetch], ['redirect-proxy', worker.dispatchFetch.bind(worker)],
+    ])) {
+      active = 0;
+      const ticket = () => buildSignedProxyUrl({ proxyBaseUrl, signingSecret, upstreamUrl: gateway + '/mount',
+        sealUpstreamUrl: true, upstreamHeaders: { Authorization: 'Bearer storage' }, mode });
+      const init = { headers: { Range: 'bytes=' + span } };
+      const response = await request(await ticket(), init);
+      assert.equal(response.status, 206);
+      assert.equal(response.headers.get('ETag'), null);
+      assert.equal(response.headers.get('Last-Modified'), null);
+      assert.match(response.headers.get('Access-Control-Expose-Headers') ?? '', /X-Stream-Storage-Origin/i);
+      const marker = response.headers.get('X-Stream-Storage-Origin');
+      assert.ok(marker && /^[\w-]{42}[AEIMQUYcgkosw048]$/u.test(marker));
+      if (pinned) assert.equal(marker, pinned);
+      pinned = marker;
+      assert.deepEqual(new Uint8Array(await response.arrayBuffer()), originalCluster);
+      const url = await ticket();
+      const head = await request(url, { method: 'HEAD', ...init });
+      assert.equal(head.status, 206);
+      assert.equal(head.headers.get('X-Stream-Storage-Origin'), marker);
+      const window = await request(url + '&window=' + span + '&layout=sparse&keepTracks=1,2,4');
+      assert.equal(window.status, 200);
+      assert.equal(window.headers.get('X-Stream-Storage-Origin'), marker);
+      assert.equal(window.headers.get('X-Stream-Source-ETag'), null);
+      assert.ok((await window.arrayBuffer()).byteLength < originalCluster.length);
+      active = 1;
+      const other = await request(url, init);
+      assert.equal(other.status, 206);
+      const changed = other.headers.get('X-Stream-Storage-Origin');
+      assert.ok(changed && changed !== marker);
+      assert.deepEqual(new Uint8Array(await other.arrayBuffer()), swappedCluster);
+      const eof = await request(url, { headers: { Range: 'bytes=' + bytes.length + '-' + (bytes.length + 1) } });
+      assert.equal(eof.status, 416);
+      assert.equal(eof.headers.get('X-Stream-Storage-Origin'), changed);
+      assert.equal((await eof.arrayBuffer()).byteLength, 0);
+    }
+  } finally {
+    await Promise.all(servers.map(server => new Promise(resolve => server.close(() => resolve(undefined)))));
+  }
 }
 
 test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via ffprobe and ffmpeg CRC verification', async () => {
@@ -515,6 +607,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       assert.equal(stitched.length, sourceBytes.length);
       assert.ok(Buffer.from(stitched).includes(font), 'Changing audio tracks must preserve attachments');
       await writeFile(switchedMkv, stitched);
+      await checkStorageRedirects(edge, proxyBaseUrl, secret, sourceMkv, switchedMkv, sourceBytes, stitched, windows[0]);
 
       await execFileAsync('ffmpeg', [
         '-v', 'error',

@@ -74,6 +74,15 @@ export async function profileSessionDeviceId(source, token, secret) {
   return toBase64Url(signature.subarray(0, 16));
 }
 
+/** A client can see the relay URL but not the final storage redirect.
+ * Bind the origin independently of a rotating ticket, path or query.
+ * @param {string} origin @param {string} secret */
+export async function storageOriginId(origin, secret) {
+  const key = await importHmacKey(secret);
+  const input = encoder.encode(JSON.stringify(['media-storage-origin-v1', origin]));
+  return toBase64Url(new Uint8Array(await crypto.subtle.sign('HMAC', key, input)));
+}
+
 /**
  * Derive a 256-bit AES-GCM key from an arbitrary sealing secret via SHA-256.
  * @param {string} secret

@@ -6,7 +6,7 @@ import { multipartMediaBody } from './multipart-ranges.mjs';
 import { stripMatroskaBody } from './ebml-strip.mjs';
 import { validWindowLength } from './matroska-elements.mjs';
 import { maxSelection, trackNumber } from './track-selection.mjs';
-import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
+import { storageOriginId, unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
 import { issuerSuffix, issueProfileTicket, profileOriginAllowed, profileTicketAllowed } from './profile-tickets.mjs';
 
 const EXPOSED_CORS_HEADERS = [
@@ -27,6 +27,7 @@ const EXPOSED_CORS_HEADERS = [
   'X-Stream-Window-Layout',
   'X-Stream-Source-ETag',
   'X-Stream-Source-Last-Modified',
+  'X-Stream-Storage-Origin',
 ].join(', ');
 
 const FORBIDDEN_UPSTREAM_HEADER_NAMES = new Set([
@@ -200,7 +201,7 @@ async function fetchUpstream(fetchImpl, initial, request, headers, env, profile)
     }
     const location = response.headers.get('Location');
     if (profile || !location || ![301, 302, 303, 307, 308].includes(response.status))
-      return { response, transport, discard };
+      return { response, transport, discard, storageOrigin: url.origin };
     discard();
     const next = new URL(location, url);
     if (!allowedUpstream(next, env) || url.protocol === 'https:' && next.protocol !== 'https:') {
@@ -395,6 +396,18 @@ export function createProxyFetchHandler() {
 
     const { response: upstreamRes, transport, discard } = upstream;
     const outHeaders = new Headers(corsHeaders);
+    // A rotating VFS link can hide a change of storage host behind a
+    // single relay URL. Keep the route distinct from the file validators.
+    // Never trust a marker supplied by the storage host itself.
+    if ([200, 206, 416].includes(upstreamRes.status)) {
+      try {
+        outHeaders.set('X-Stream-Storage-Origin', await storageOriginId(upstream.storageOrigin, signingSecret));
+        request.signal.throwIfAborted();
+      } catch {
+        discard();
+        return new Response(null, { status: 502, headers: corsHeaders });
+      }
+    }
     for (const passHeader of ['Content-Type', 'Accept-Ranges', 'ETag', 'Last-Modified']) {
       const val = upstreamRes.headers.get(passHeader);
       if (val) outHeaders.set(passHeader, val);
