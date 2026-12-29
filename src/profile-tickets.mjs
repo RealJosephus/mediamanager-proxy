@@ -12,13 +12,36 @@ const playerAgents = {
 };
 /** @typedef {import('./proxy-handler.mjs').ProxyEnv} Env */
 /** @typedef {{ source: string, userId: string, revision: string, kind?: 'jellyfin' | 'emby' }} Profile */
-/** @typedef {{Type?: string, Index?: number, IsEncrypted?: boolean, IsExternal?: boolean}} MediaStream */
+/** @typedef {{Type?: string, Index?: number, Codec?: string, IsAttachedPic?: boolean, IsEncrypted?: boolean, IsExternal?: boolean}} MediaStream */
 /**
  * @typedef {{
  *   Id?: string, SupportsDirectPlay?: boolean, RequiresOpening?: boolean, IsInfiniteStream?: boolean,
  *   IsEncrypted?: boolean, DrmInfos?: unknown[], Container?: string, MediaStreams?: MediaStream[]
  * }} MediaSource
  */
+
+/** Match the source plugins' uniqueness check without rewriting opaque
+ * source IDs or changing the exact edition requested from the server.
+ * @param {unknown} id */
+function editionKey(id) {
+  return typeof id === 'string' && /^(?:[a-f\d]{32}|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})$/iu.test(id)
+    ? id.replaceAll('-', '').toLowerCase() : id;
+}
+
+/** Jellyfin can report "mkv,webm" and FFprobe can report
+ * "matroska,webm". WebM on its own does not select Matroska windows.
+ * @param {unknown} value */
+function matroskaContainer(value) {
+  return typeof value === 'string' && value.toLowerCase().split(',').some(name => /^(?:mkv|matroska)$/u.test(name.trim()));
+}
+
+/** The server can omit codec details in the permission response. When
+ * present, they must still fit the player's selected decoder.
+ * @param {MediaStream | undefined} stream @param {string} supported */
+function matchesCodec(stream, supported) {
+  return !!stream && (stream.Codec === undefined || typeof stream.Codec === 'string' && !!stream.Codec
+    && supported.toLowerCase().split(',').includes(stream.Codec.toLowerCase()));
+}
 
 /** HTTPS in production; HTTP loopback also supports a local installation. @param {unknown} value */
 function baseUrl(value) {
@@ -101,7 +124,7 @@ async function readSelection(request, signal) {
     if (typeof id !== 'string' || !identifier.test(id)) throw Error();
   }
   const { Container, VideoCodec, AudioCodec } = data.directPlayProfile;
-  if (![Container, VideoCodec, AudioCodec].every(s => typeof s === 'string' && /^[\w,.-]{1,512}$/u.test(s))
+  if (![Container, VideoCodec, AudioCodec].every(s => typeof s === 'string' && /^[\w,.-]{1,512}$/u.test(s)) || !matroskaContainer(Container)
     || !Number.isSafeInteger(data.audioStreamIndex) || data.audioStreamIndex < 0) throw Error();
   // The decoder maps a source index to a Matroska track by its ordinal
   // among embedded audio streams. A single matching index is insufficient.
@@ -184,8 +207,9 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     /** @type {{ErrorCode?: string, MediaSources?: MediaSource[]}} */
     const result = await readJson(permission, options.signal, 8 * 1024 * 1024);
     if (!Array.isArray(result?.MediaSources)) return reject(403);
-    const matches = result.MediaSources.filter(row => row?.Id === selected.mediaSourceId);
-    if (matches.length !== 1) return reject(403);
+    const key = editionKey(selected.mediaSourceId);
+    const matches = result.MediaSources.filter(row => editionKey(row?.Id) === key);
+    if (matches.length !== 1 || matches[0].Id !== selected.mediaSourceId) return reject(403);
     const [source] = matches;
     const streams = Array.isArray(source?.MediaStreams) ? source.MediaStreams : [];
     if (streams.some(s => !s || typeof s.Type !== 'string')) return reject(403);
@@ -193,9 +217,12 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     if (audio.some(s => !Number.isSafeInteger(s.Index))) return reject(403);
     const audioStreamIndices = audio.map(s => Number(s.Index)).sort((a, b) => a - b);
     const embedded = new Set(audioStreamIndices);
+    const video = streams.find(s => s.Type === 'Video' && !s.IsExternal && !s.IsAttachedPic);
+    const chosen = audio.find(s => s.Index === selected.audioStreamIndex);
     if (result.ErrorCode || source?.SupportsDirectPlay !== true || source.RequiresOpening || source.IsInfiniteStream
-      || source.IsEncrypted || source.DrmInfos?.length || !/^(?:mkv|matroska)$/i.test(source.Container ?? '')
-      || streams.some(s => s.IsEncrypted) || !streams.some(s => s.Type === 'Video' && !s.IsExternal)
+      || source.IsEncrypted || source.DrmInfos?.length || !matroskaContainer(source.Container)
+      || streams.some(s => s.IsEncrypted) || !matchesCodec(video, selected.directPlayProfile.VideoCodec)
+      || !matchesCodec(chosen, selected.directPlayProfile.AudioCodec)
       || streams.some(s => (s.IsExternal || s.Type !== 'Audio') && s.Index !== undefined && embedded.has(s.Index))
       || audioStreamIndices.length !== selected.audioStreamIndices.length
       || audioStreamIndices.some((index, i) => index !== selected.audioStreamIndices[i])) return reject(403);

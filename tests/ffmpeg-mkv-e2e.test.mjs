@@ -78,10 +78,16 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
     ]);
 
     const sourceBytes = new Uint8Array(await readFile(sourceMkv));
-    const audioProbe = await execFileAsync('ffprobe', [
-      '-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', sourceMkv,
+    const probe = await execFileAsync('ffprobe', [
+      '-v', 'error', '-show_entries', 'format=format_name:stream=index,codec_name,codec_type', '-of', 'json', sourceMkv,
     ]);
-    const audioStreamIndices = audioProbe.stdout.trim().split(/\s+/u).map(Number);
+    /** @type {{format: {format_name: string}, streams: {index: number, codec_name: string, codec_type: string}[]}} */
+    const info = JSON.parse(probe.stdout);
+    assert.ok(info.format.format_name.split(',').includes('matroska'));
+    const mediaStreams = info.streams.map(({ index, codec_name, codec_type }) => ({
+      Type: codec_type[0].toUpperCase() + codec_type.slice(1), Index: index, Codec: codec_name,
+    }));
+    const audioStreamIndices = mediaStreams.filter(stream => stream.Type === 'Audio').map(stream => stream.Index);
     assert.deepEqual(audioStreamIndices, [1, 2]);
     const fontOffset = Buffer.from(sourceBytes).indexOf(font);
     assert.ok(fontOffset > 0);
@@ -94,8 +100,8 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
           res.end(JSON.stringify({ Id: 'viewer', Policy: { EnableMediaPlayback: true } })); return;
         }
         if (req.url.startsWith('/api/Items/movie/PlaybackInfo?')) {
-          res.end(JSON.stringify({ MediaSources: [{ Id: 'edition', Container: 'mkv', SupportsDirectPlay: true,
-            MediaStreams: [{ Type: 'Video', Index: 0 }, { Type: 'Audio', Index: 1 }, { Type: 'Audio', Index: 2 }, { Type: 'Subtitle', Index: 3 }] }] })); return;
+          res.end(JSON.stringify({ MediaSources: [{ Id: 'edition', Container: info.format.format_name, SupportsDirectPlay: true,
+            MediaStreams: mediaStreams }] })); return;
         }
         if (!req.url.startsWith('/api/Videos/movie/stream?')) { res.writeHead(404).end(); return; }
         if (req.headers['user-agent'] !== 'Jellyfin for Android/2.7.3 (Linux;Android 13) AndroidXMedia3/1.8.0') {
@@ -244,7 +250,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       const issued = await edge.dispatchFetch(source + 'mediamanager-proxy/tickets', {
         method: 'POST', headers: { Origin: playerOrigin, 'Content-Type': 'application/json', 'X-Emby-Token': 'viewer-session' },
         body: JSON.stringify({ itemId: 'movie', mediaSourceId: 'edition', userId: 'viewer', audioStreamIndex: 1, audioStreamIndices,
-          playSessionId: 'playing', deviceId: 'test-device', directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac,pcm_s24le' } }),
+          playSessionId: 'playing', deviceId: 'test-device', directPlayProfile: { Container: 'mkv,matroska,webm', VideoCodec: 'h264', AudioCodec: 'flac,pcm_s24le' } }),
       });
       assert.equal(issued.status, 200);
       const approval = /** @type {{endpoint: string, audioStreamIndices: number[]}} */ (await issued.json());

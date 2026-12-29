@@ -50,6 +50,8 @@ Tickets last five minutes. During playback the player can renew the current stre
 
 The issuer accepts up to 8 KiB of selection data. Include the selected `audioStreamIndex` and every embedded audio stream index in ascending order in `audioStreamIndices`. The issuer checks a unique edition and returns the verified list with each ticket. A changed or ambiguous list invalidates the mapping from stream indices to Matroska track numbers. External audio files do not contribute to the ordering.
 
+An edition can advertise a list of formats such as Jellyfin's `mkv,webm` or FFprobe's `matroska,webm`. Both the edition and decoder profile must include `mkv` or `matroska`. The issuer checks the selected embedded audio and the first embedded video against the profile when the source reports their codecs. Cover art does not count as a video track.
+
 Reading the selection and checking the session, account and playback permission share a ten-second deadline, with an 8 MiB limit on each decoded JSON response. A player disconnect releases outstanding reads. A change to the approved profile, player origin or stream address during those checks prevents issuance. If authorization fails, the player retains its direct media path.
 
 ## Updating the container runtime

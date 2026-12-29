@@ -322,6 +322,55 @@ test('profile issuer checks current source permissions and binds finite reads to
   assert.equal((await mint()).status, 403);
 });
 
+test('Matroska aliases require one exact edition with supported embedded video and selected audio', async () => {
+  const source = 'https://library.example/api/', origin = 'https://player.example';
+  const Id = 'ab01234567894abc8def0123456789ab';
+  const video = { Type: 'Video', Index: 0, Codec: 'H264' };
+  const cover = { Type: 'Video', Index: 5, Codec: 'mjpeg', IsAttachedPic: true };
+  const first = { Type: 'Audio', Index: 1, Codec: 'aac' };
+  const selected = { Type: 'Audio', Index: 3, Codec: 'FLAC' };
+  const edition = { Id, Container: 'mkv,webm', SupportsDirectPlay: true, MediaStreams: [cover, first, video, selected] };
+  const selection = { userId: 'viewer', itemId: 'movie', mediaSourceId: Id, playSessionId: 'playing', deviceId: 'device',
+    audioStreamIndex: 3, audioStreamIndices: [1, 3], directPlayProfile: { Container: 'mkv,matroska,webm', VideoCodec: 'vp9,h264', AudioCodec: 'flac' } };
+  let queries = 0;
+  /** @param {unknown[]} mediaSources */
+  const mint = (mediaSources, request = selection) => worker.fetch(new Request(source + 'mediamanager-proxy/tickets', {
+    method: 'POST', headers: { Origin: origin, 'X-Emby-Token': 'session', 'Content-Type': 'application/json' },
+    body: JSON.stringify(request),
+  }), {
+    PROXY_SIGNING_SECRET: SIGN_SECRET, CLIENT_PROXY_PUBLIC_URL: 'https://edge.example/', ALLOWED_ORIGINS: origin,
+    CLIENT_PROXY_PROFILES: JSON.stringify([{ source, userId: 'viewer', revision: 'active' }]),
+    async upstreamFetch(input, init) {
+      queries++;
+      const req = new Request(input, init);
+      if (req.url === source + 'Users/Me') return Response.json({ Id: 'viewer', Policy: { EnableMediaPlayback: true } });
+      assert.equal(new URL(req.url).pathname, '/api/Items/movie/PlaybackInfo');
+      assert.equal(new URL(req.url).searchParams.get('AudioStreamIndex'), '3');
+      return Response.json({ MediaSources: mediaSources });
+    },
+  });
+  assert.equal((await mint([edition], { ...selection,
+    directPlayProfile: { ...selection.directPlayProfile, Container: 'webm,mp4' } })).status, 400);
+  assert.equal(queries, 0);
+  for (const Container of ['mkv,webm', 'matroska,webm', 'webm, MKV', 'mkv', 'Matroska']) {
+    const response = await mint([{ ...edition, Container }]);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).audioStreamIndices, [1, 3]);
+  }
+  for (const denied of [
+    [edition, { ...edition, Id: 'AB012345-6789-4ABC-8DEF-0123456789AB' }],
+    [{ ...edition, Id: Id.toUpperCase() }],
+    ...['webm', 'notmkv,webm', 'mkv2', ['mkv'], null].map(Container => [{ ...edition, Container }]),
+    ...[[cover, first, selected], [{ ...video, IsExternal: true }, first, selected],
+      [{ ...video, Codec: 'av1' }, first, selected], [video, first, { ...selected, Codec: 'aac' }]]
+      .map(MediaStreams => [{ ...edition, MediaStreams }]),
+  ]) {
+    const response = await mint(denied);
+    assert.equal(response.status, 403);
+    assert.equal(await response.text(), '');
+  }
+});
+
 test('HMAC-SHA256 ticket signing, verification, tamper detection, and AES-256-GCM header sealing', async () => {
   const sealed = await sealUpstreamHeaders({
     Referer: 'https://cloud.example.com/drive',
