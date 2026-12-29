@@ -55,6 +55,9 @@ test('multipart media preserves split MIME framing, binary payloads, suffixes an
     ['bytes=0-1,1-2,4-5', part('0-2/8', 'abc') + second + end],
     ['bytes=0-1,1-2,4-5', first + part('1-2/8', 'bc') + second + end],
     ['bytes=0-1,1-2,2-3', part('0-3/8', 'abcd') + end],
+    ['bytes=0-1,0-1,4-5', first + second + first + end],
+    ['bytes=-4,6-12', part('6-7/8', 'gh') + part('4-7/8', 'efgh') + end],
+    ['bytes=0-1,1-2,2-3', part('2-3/*', 'cd') + part('0-2/8', 'abc') + end],
     ['bytes=0-1,4-12', part('0-1/20', 'ab') + part('4-12/20', '\r\n--A,B\r\n') + end],
     ['bytes=9007199254740993-9007199254740994,-1', part('9007199254740993-9007199254740994/9007199254740997', 'ab')
       + part('9007199254740996-9007199254740996/9007199254740997', 'z') + end],
@@ -68,6 +71,43 @@ test('multipart media preserves split MIME framing, binary payloads, suffixes an
       assert.equal(await response.text(), document);
     }
   }
+});
+
+test('a multipart relay limits repeated bytes to the overlaps in the actual request', async () => {
+  for (const [range, document] of [
+    // Both responses cover exactly 0-5 in two parts with eight bytes.
+    // Only 2 and 3 were requested twice, never 0 or 1.
+    ['bytes=0-3,2-5', part('0-5/8', 'abcdef') + first + end],
+    ['bytes=0-3,2-5', second + part('0-5/8', 'abcdef') + end],
+    ['bytes=0-1,2-3', part('0-3/8', 'abcd') + first + end],
+    ['bytes=-4,6-12', part('4-7/8', 'efgh') + second + end],
+    ['bytes=0-3,2-5', part('0-5/*', 'abcdef') + first + end],
+    ['bytes=9007199254740993-9007199254740996,-4',
+      part('9007199254740993-9007199254740998/9007199254740999', 'abcdef')
+      + part('9007199254740997-9007199254740998/9007199254740999', 'ef') + end],
+  ]) {
+    for (const length of [undefined, document.length]) {
+      const response = await relay(range, split(document), length);
+      assert.equal(response.status, 206);
+      await assert.rejects(response.arrayBuffer(), /multipart/iu, range);
+    }
+  }
+});
+
+test('an oversized coalesced part is rejected before pulling its payload', async () => {
+  let reads = 0, cancelled = false;
+  const prefix = part('0-3/8', 'abcd') + '--A,B\r\nContent-Range: bytes 0-3/8\r\n\r\n';
+  const raw = new ReadableStream({
+    pull(controller) {
+      if (++reads === 1) controller.enqueue(new TextEncoder().encode(prefix));
+      else controller.close();
+    },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const response = await relay('bytes=0-1,2-3', raw);
+  await assert.rejects(response.arrayBuffer(), /Unexpected multipart byte range/u);
+  assert.equal(reads, 1);
+  assert.equal(cancelled, true);
 });
 
 test('malformed, shifted, transformed or incomplete multipart reads cannot finish successfully', async () => {

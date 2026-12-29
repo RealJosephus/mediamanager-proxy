@@ -5,17 +5,45 @@ import { byteRangeUnion, hasMediaTransform, mediaRangeLength, resolvedByteRanges
 /** @typedef {NonNullable<ReturnType<typeof import('./media-range.mjs').byteRangeEnvelope>>} Envelope */
 /** @typedef {{first: bigint, last: bigint}} Span */
 
+/** A server can combine overlapping reads, but cannot repeat a byte more
+ * often than requested. A union alone loses this information. Sweep the
+ * part boundaries without keeping media or expanding individual bytes.
+ * @param {Span[]} requested @param {Span[]} received */
+function verifyCoverage(requested, received) {
+  const edges = [];
+  for (const { first, last } of requested) {
+    edges.push({ at: first, requested: 1, received: 0 }, { at: last + 1n, requested: -1, received: 0 });
+  }
+  for (const { first, last } of received) {
+    edges.push({ at: first, requested: 0, received: 1 }, { at: last + 1n, requested: 0, received: -1 });
+  }
+  edges.sort((a, b) => a.at < b.at ? -1 : a.at > b.at ? 1 : 0);
+  let allowed = 0, actual = 0;
+  for (let i = 0; i < edges.length;) {
+    const position = edges[i].at;
+    do {
+      const edge = edges[i++];
+      allowed += edge.requested;
+      actual += edge.received;
+    } while (i < edges.length && edges[i].at === position);
+    if (actual > allowed) throw Error('Repeated multipart media bytes.');
+    if (allowed && !actual) throw Error('Incomplete multipart byte ranges.');
+  }
+}
+
 /** Parts may arrive out of order or coalesced. Check each one before
  * releasing its bytes, then compare the coverage at the closing delimiter.
  * @param {Envelope['ranges']} ranges @param {Headers} source */
 function coverage(ranges, source) {
   /** @type {Span[]} */
   const received = [];
+  /** @type {Span[]} */
+  let requested = [];
   /** @type {Span[] | undefined} */
   let expected;
   /** @type {bigint | undefined} */
   let total;
-  let count = 0;
+  let budget = 0n, bytes = 0n;
   const version = new Headers(source);
   return {
     /** @param {Headers} headers */
@@ -44,7 +72,8 @@ function coverage(ranges, source) {
       if (!expected) {
         const spans = resolvedByteRanges(ranges, total);
         if (!spans) throw Error('Missing multipart media size.');
-        count = spans.length;
+        requested = spans;
+        budget = spans.reduce((sum, span) => sum + span.last - span.first + 1n, 0n);
         expected = byteRangeUnion(spans);
       }
       const first = BigInt(range[1]), last = BigInt(range[2]);
@@ -55,18 +84,16 @@ function coverage(ranges, source) {
         else high = middle;
       }
       const span = expected[low];
-      if (received.length >= count || !span || first < span.first || last > span.last) {
+      if (received.length >= requested.length || !span || first < span.first || last > span.last || bytes + length > budget) {
         throw Error('Unexpected multipart byte range.');
       }
+      bytes += length;
       received.push({ first, last });
       return length;
     },
     finish() {
-      const union = byteRangeUnion(received);
-      if (!expected || expected.length !== union.length ||
-        expected.some(({ first, last }, i) => first !== union[i].first || last !== union[i].last)) {
-        throw Error('Incomplete multipart byte ranges.');
-      }
+      if (!expected) throw Error('Incomplete multipart byte ranges.');
+      verifyCoverage(requested, received);
     },
   };
 }
