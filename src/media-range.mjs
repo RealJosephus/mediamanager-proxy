@@ -157,20 +157,58 @@ export function confirmsEndOfMedia(requested, headers) {
   return (!request[2] || BigInt(request[2]) >= start) && start >= BigInt(match[1]);
 }
 
+/** @param {string | null} requested */
+function multipleByteRanges(requested) {
+  if (!requested || !/^bytes\s*=/iu.test(requested)) return;
+  const spans = requested.slice(requested.indexOf('=') + 1).split(',');
+  if (spans.length < 2) return;
+  const ranges = [];
+  for (const span of spans) {
+    const match = byteRequest.exec('bytes=' + span);
+    if (!match) return;
+    const start = match[1] ? BigInt(match[1]) : undefined;
+    const end = match[2] ? BigInt(match[2]) : undefined;
+    if (start === undefined ? !end : end !== undefined && end < start) return;
+    ranges.push({ start, end });
+  }
+  return ranges;
+}
+
+/** Some storage servers return a single part for overlapping ranges or
+ * when only one range is satisfiable. Require a known total before clipping
+ * or resolving suffixes. Never combine across an unrequested gap.
+ * @param {string | null} requested @param {string | null} contentRange */
+export function singleByteRange(requested, contentRange) {
+  if (!requested?.includes(',')) return requested;
+  const size = /^bytes (?:\d+-\d+|\*)\/(\d+)$/iu.exec(contentRange ?? '');
+  if (!size) return null;
+  const ranges = multipleByteRanges(requested);
+  if (!ranges) return null;
+  const total = BigInt(size[1]);
+  const spans = [];
+  for (const { start, end } of ranges) {
+    const first = start ?? (end && end < total ? total - end : 0n);
+    if (first < total) spans.push({ first, last: start === undefined || end === undefined || end >= total ? total - 1n : end });
+  }
+  // The caller still checks the returned Content-Range and If-Range. An
+  // empty union can only match an unsatisfied response for this exact size.
+  if (!spans.length) return 'bytes=' + total + '-';
+  spans.sort((a, b) => a.first < b.first ? -1 : a.first > b.first ? 1 : 0);
+  let last = spans[0].last;
+  for (const span of spans) {
+    if (span.first > last + 1n) return null;
+    if (span.last > last) last = span.last;
+  }
+  return 'bytes=' + spans[0].first + '-' + last;
+}
+
 /** A multipart envelope is valid only for a request with multiple byte
  * ranges. A comma in a quoted MIME boundary is part of that boundary.
  * @param {string | null} requested @param {string | null} type */
 export function isByteRangeEnvelope(requested, type) {
-  if (!requested || !type || !/^bytes\s*=/iu.test(requested)) return false;
-  const spans = requested.slice(requested.indexOf('=') + 1).split(',');
-  if (spans.length < 2 || !spans.every(span => {
-    const match = byteRequest.exec('bytes=' + span);
-    if (!match) return false;
-    if (!match[1]) return !!match[2] && BigInt(match[2]) > 0n;
-    return !match[2] || BigInt(match[2]) >= BigInt(match[1]);
-  })) return false;
+  if (!type) return false;
   const start = /^multipart\/byteranges\s*/iu.exec(type);
-  if (!start) return false;
+  if (!start || !multipleByteRanges(requested)) return false;
   // Parse each parameter once. Reject combined Content-Type fields, missing
   // or repeated boundaries, and incomplete quoted values.
   const parameter = /;\s*([!#$%&'*+.^_\x60|~a-zA-Z0-9-]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([!#$%&'*+.^_\x60|~a-zA-Z0-9-]+))\s*/uy;

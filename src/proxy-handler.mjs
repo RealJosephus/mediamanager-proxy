@@ -1,7 +1,7 @@
 // @ts-check
 
 import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
-  isByteRangeEnvelope, mediaModificationDate, mediaRangeLength, mediaResponseBody } from './media-range.mjs';
+  isByteRangeEnvelope, mediaModificationDate, mediaRangeLength, mediaResponseBody, singleByteRange } from './media-range.mjs';
 import { stripMatroskaBody } from './ebml-strip.mjs';
 import { maxSelection, trackNumber } from './track-selection.mjs';
 import { unsealUpstreamHeaders, verifyProxyTicket } from './crypto-ticket.mjs';
@@ -397,11 +397,12 @@ export function createProxyFetchHandler() {
     const sourceDate = mediaModificationDate(upstreamRes.headers.get('Date'));
     if (sourceDate) outHeaders.set('Date', sourceDate);
     const contentRange = upstreamRes.headers.get('Content-Range');
-    if (upstreamRes.status === 416 && !clientRange?.includes(',')) {
+    const requested = singleByteRange(upstreamHeaders.get('Range'), contentRange);
+    if (upstreamRes.status === 416) {
       // Upstream error documents can include private storage details. Keep only the verified length.
       discard();
       if (windowBounds || hasMediaTransform(upstreamRes.headers) || !matchesMediaValidator(clientIfRange, upstreamRes.headers)
-        || !confirmsEndOfMedia(upstreamHeaders.get('Range'), upstreamRes.headers))
+        || !confirmsEndOfMedia(requested, upstreamRes.headers))
         return new Response(null, { status: 502, headers: corsHeaders });
       outHeaders.set('Content-Range', /** @type {string} */ (contentRange));
       outHeaders.delete('Content-Type');
@@ -437,7 +438,7 @@ export function createProxyFetchHandler() {
       return new Response(null, { status: 502, headers: corsHeaders });
     }
     if ((upstreamRes.status === 206 && !multipart) || bounds && upstreamRes.ok) {
-      rangeLength = mediaRangeLength(upstreamHeaders.get('Range'), clientIfRange, upstreamRes.headers,
+      rangeLength = mediaRangeLength(requested, clientIfRange, upstreamRes.headers,
         { exact: !!windowBounds, requireTotal: !!ticket.profileGrant || !!windowBounds });
       if (upstreamRes.status !== 206 || rangeLength === undefined || (request.method !== 'HEAD' && !upstreamRes.body)) {
         discard();

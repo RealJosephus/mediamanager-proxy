@@ -49,14 +49,21 @@ for (const { runtime, executable, args } of listeners) {
       let requests = 0;
       const source = createServer((request, response) => {
         requests++;
-        const range = /^bytes=(\d+)-(\d+)$/u.exec(request.headers.range ?? '');
+        const combined = request.headers.range === 'bytes=400-610,600-843';
+        const beyond = request.headers.range === 'bytes=' + media.length + '-,' + (media.length + 10) + '-';
+        const range = /^bytes=(\d+)-(\d+)$/u.exec(combined ? 'bytes=400-843' : request.headers.range ?? '');
         const path = request.url ?? '';
         const closed = abandoned.get(path), tail = finish.get(path);
-        if (!range || request.headers.cookie !== 'session=test-only' || request.headers['if-range'] !== validator
+        if (request.headers.cookie !== 'session=test-only' || request.headers['if-range'] !== validator
           || request.headers.referer !== 'https://drive.example/' || path !== '/media' && !closed && !tail) {
           response.writeHead(400).end();
           return;
         }
+        if (beyond) {
+          response.writeHead(416, { 'Content-Range': 'bytes */' + media.length, ETag: validator }).end('private diagnostics');
+          return;
+        }
+        if (!range) { response.writeHead(400).end(); return; }
         const start = Number(range[1]), end = Number(range[2]), bytes = media.subarray(start, end + 1);
         // Keep these responses open indefinitely. Only the proxy can close
         // their sockets, including the previous hop of a successful redirect.
@@ -132,7 +139,14 @@ for (const { runtime, executable, args } of listeners) {
       await mixed.arrayBuffer();
       assert.equal(requests, 0);
       for (const method of ['GET', 'HEAD']) {
-        const response = await fetch(url, { method, signal, headers: { ...headers, Range: 'bytes=400-843' } });
+        const end = await fetch(url, { method, signal, headers: { ...headers,
+          Range: 'bytes=' + media.length + '-,' + (media.length + 10) + '-' } });
+        assert.equal(end.status, 416);
+        assert.equal(end.headers.get('Content-Range'), 'bytes */' + media.length);
+        assert.equal(await end.text(), '');
+      }
+      for (const method of ['GET', 'HEAD']) for (const range of ['bytes=400-843', 'bytes=400-610,600-843']) {
+        const response = await fetch(url, { method, signal, headers: { ...headers, Range: range } });
         assert.equal(response.status, 206);
         assert.equal(response.headers.get('Content-Range'), 'bytes 400-843/' + media.length);
         assert.equal(response.headers.get('Content-Length'), '444', runtime + ' ' + method + ' range length');
@@ -216,7 +230,7 @@ for (const { runtime, executable, args } of listeners) {
         });
         signal.throwIfAborted();
       }
-      // Two native reads, four indexed windows and one successful redirect target.
-      assert.equal(requests, 7 + finish.size + abandoned.size);
+      // Six native reads, four indexed windows and one successful redirect target.
+      assert.equal(requests, 11 + finish.size + abandoned.size);
     });
 }

@@ -72,6 +72,8 @@ Each redirect ends the previous origin request before starting the next one. Can
 
 Raw responses preserve a valid HTTP `Date` from the final source. This lets a client compare `Last-Modified` with the source clock before deciding whether a date is suitable for resuming a file. Transformed responses have their own generation time.
 
+A raw request for multiple byte ranges can return a multipart response or a single contiguous span. For a single span, the proxy uses the original file length to resolve suffixes and clip ranges at EOF. The span must cover every requested byte still available and contain no gaps between the ranges. When all ranges start beyond EOF, the proxy preserves the verified file length on HTTP 416 and discards the origin's error page. Profile tickets still require one bounded range per read.
+
 Web and PWA decoder playback can strip unselected **embedded audio** from finite, indexed, multi-audio Matroska DirectPlay streams. Video, subtitle and other tracks remain available. Track changes acquire a fresh selection at the current playback position. Ordinary metadata reads use raw byte ranges. Only complete supported Clusters are compacted. The decoder reconstructs source byte offsets locally for seeking.
 
 Use the strong ETag from the first range as the If-Range validator. On origins with only a Last-Modified date, send the exact HTTP date. Each Cluster response carries the original file length in X-Stream-Window-Range and the available source validators in X-Stream-Source-ETag and X-Stream-Source-Last-Modified. Check those values before using any transformed bytes.

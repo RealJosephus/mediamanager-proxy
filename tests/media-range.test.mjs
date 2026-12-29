@@ -662,6 +662,60 @@ test('only an unambiguous multi-range response can carry a MIME envelope', async
   }
 });
 
+test('a single response to multiple byte ranges must cover exactly their satisfiable union', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) {
+    /** @param {string} range @param {string} contentRange */
+    const read = (range, contentRange, tag = '"current"', length = '4') => handle(new Request(address, {
+      method, headers: { Range: range, 'If-Range': '"current"' },
+    }), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async (url, init) => {
+        assert.equal(new Headers(init?.headers).get('Range'), range);
+        const status = contentRange.includes('*/') ? 416 : 206;
+        const payload = status === 416 ? 'private diagnostics' : 'abcd';
+        return new Response(method === 'HEAD' ? null : payload, { status, headers: {
+          'Content-Range': contentRange, ETag: tag, 'Content-Length': length,
+        } });
+      },
+    });
+    for (const [range, extent] of [
+      ['bytes=6-7, 4-5', 'bytes 4-7/8'],
+      ['bytes=6-,4-6,5-5,10-', 'bytes 4-7/8'],
+      ['bytes=-2, 4-5', 'bytes 4-7/8'],
+      ['bytes=4-80,10-', 'bytes 4-7/8'],
+      ['bytes=9-10,-9', 'bytes 0-3/4'],
+      ['bytes=9007199254740993-9007199254740994,-2', 'bytes 9007199254740993-9007199254740996/9007199254740997'],
+    ]) {
+      const result = await read(range, extent);
+      assert.equal(result.status, 206, range);
+      assert.equal(result.headers.get('Content-Range'), extent);
+      assert.equal(result.headers.get('X-Stream-Stripped-Bytes'), '0');
+      assert.equal(await result.text(), method === 'HEAD' ? '' : 'abcd');
+    }
+    for (const range of ['bytes=4-5,7-', 'bytes=3-5,6-7', 'bytes=4-7,6-5', 'bytes=4-7,', 'bytes=4-7,-0',
+      'bytes=6-7,6-7', 'bytes=8-9,11-', 'bytes=-5,6-7']) {
+      assert.equal((await read(range, 'bytes 4-7/8')).status, 502, range);
+    }
+    for (const result of [await read('bytes=4-5,6-7', 'bytes 4-7/*'), await read('bytes=4-5,6-7', 'bytes 4-7/8', '"old"'),
+      await read('bytes=4-5,6-7', 'bytes 4-7/8', '"current"', '5'), await read('bytes=7-9,8-', 'bytes */8'),
+      await read('bytes=8-9,-1', 'bytes */8'), await read('bytes=8-9,10-', 'bytes */8', '"old"')]) {
+      assert.equal(result.status, 502);
+      assert.equal(result.headers.has('Content-Range'), false);
+    }
+    for (const [range, extent] of [['bytes=8-9,10-', 'bytes */8'], ['bytes=-1,2-3', 'bytes */0']]) {
+      const result = await read(range, extent);
+      assert.equal(result.status, 416);
+      assert.equal(result.headers.get('Content-Range'), extent);
+      assert.equal(result.headers.get('ETag'), '"current"');
+      assert.equal(await result.text(), '');
+    }
+  }
+});
+
 test('public end-of-media checks preserve the full file length and reject a reversed or missing range', () => {
   const headers = new Headers({ 'Content-Range': 'bytes */9007199254740993' });
   assert.equal(confirmsEndOfMedia('bytes=9007199254740993-', headers), true);
