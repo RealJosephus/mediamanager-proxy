@@ -18,6 +18,8 @@ Node and Bun share the HTTP adapter to preserve `Content-Length` on streamed ran
 
 The media-server operator mounts the ticket issuer at the media API origin. The player can then fetch the sealed ticket from that origin and use a separate host for media delivery. Both routes run the same proxy configuration.
 
+Use HTTPS directory URLs for profile mounts. HTTP is also accepted on loopback. Leave out credentials, queries and fragments, including empty `?` and `#` suffixes. Encode reserved characters in directory names as path data, such as `%3F` and `%23`. The SDK's `proxyBaseUrl` also expects a directory URL. The upstream media URL can still carry signed query parameters.
+
 MediaManager administrators can check a delivery profile before activating it. Route `GET /health` on the same base path as `GET /stream`. Without a ticket this endpoint reports runtime availability. A signed check carries a sealed, random identifier under `https://check.mediamanager.invalid/` and returns that identifier in `X-Stream-Check` on a 204 response. Both services must agree on their signing and sealing keys. Checks never fetch an upstream, and the health endpoint rejects media tickets.
 
 1. Set a random server-side `PROXY_SIGNING_SECRET` and `PROXY_SEALING_SECRET` on the issuer and stream service. For example, generate each value with `openssl rand -hex 32`.

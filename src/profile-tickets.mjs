@@ -1,5 +1,5 @@
 // @ts-check
-import { buildSignedProxyUrl, profileSessionDeviceId } from './crypto-ticket.mjs';
+import { buildSignedProxyUrl, profileSessionDeviceId, proxyMount } from './crypto-ticket.mjs';
 import { discardResponse, fetchForRequest, requestBody } from './media-range.mjs';
 
 export const issuerSuffix = 'mediamanager-proxy/tickets';
@@ -57,10 +57,8 @@ function matchesCodec(stream, supported) {
 
 /** HTTPS in production; HTTP loopback also supports a local installation. @param {unknown} value */
 function baseUrl(value) {
-  if (typeof value !== 'string') throw Error();
-  const url = new URL(value);
-  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
-    || url.username || url.password || url.search || url.hash) throw Error();
+  const url = proxyMount(value);
+  if (url.protocol !== 'https:' && !['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) throw Error();
   return url.href.replace(/\/*$/, '/');
 }
 

@@ -52,7 +52,9 @@ const FORBIDDEN_UPSTREAM_HEADER_NAMES = new Set([
  * @returns {boolean}
  */
 export function isPrivateOrLoopbackHost(hostname) {
-  const host = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  // An absolute DNS name includes a final root dot. Use the same policy
+  // for both spellings without changing the address or Host sent upstream.
+  const host = hostname.trim().toLowerCase().replace(/\.$/u, '').replace(/^\[|\]$/g, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
     return true;
   }

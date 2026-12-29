@@ -229,6 +229,18 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
   };
 }
 
+/** A mount is a directory. Even an empty query or fragment moves an
+ * appended slash out of its path and can send credentials to a parent
+ * mount. Check the original spelling, preserving encoded path delimiters.
+ * @param {unknown} value */
+export function proxyMount(value) {
+  if (typeof value !== 'string' || /[?#\\\s]/u.test(value)) throw Error('Invalid proxy mount.');
+  const url = new URL(value);
+  if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw Error('Invalid proxy mount.');
+  if (!url.pathname.endsWith('/')) url.pathname += '/';
+  return url;
+}
+
 /**
  * Build a ready-to-fetch signed proxy URL for `redirect-proxy`, `proxy-via-server`, or `client-proxy` flows.
  *
@@ -249,7 +261,7 @@ export async function verifyProxyTicket(token, signingSecret, nowEpochSeconds = 
  * @returns {Promise<string>}
  */
 export async function buildSignedProxyUrl(input) {
-  const base = new URL(input.proxyBaseUrl);
+  const base = proxyMount(input.proxyBaseUrl);
   const now = input.nowEpochSeconds ?? Math.floor(Date.now() / 1000);
   const ttl = input.ttlSeconds ?? 900;
   const sealSecret = input.sealingSecret ?? input.signingSecret;
@@ -269,7 +281,7 @@ export async function buildSignedProxyUrl(input) {
     origin: input.origin,
   }, input.signingSecret);
 
-  const target = new URL('stream', base.href.endsWith('/') ? base.href : `${base.href}/`);
+  const target = new URL('stream', base);
   target.searchParams.set('ticket', ticket);
   return target.href;
 }

@@ -226,6 +226,38 @@ test('a ticket requires fresh and complete session, policy and playback document
   }
 });
 
+test('issuer, delivery and SDK reject ambiguous mounts before sending credentials', async () => {
+  const origin = 'https://player.example';
+  const profile = { source: 'https://library.example/group/api', userId: 'viewer', revision: 'active' };
+  const edge = 'https://edge.example/group/media';
+  const signed = { signingSecret: SIGN_SECRET, upstreamUrl: 'https://cdn.example/movie.mkv?key=one&key=two' };
+  let requests = 0;
+  for (const suffix of ['?', '#', '?#', '?format=json', '#section', '\\prefix', ' extra']) {
+    await assert.rejects(buildSignedProxyUrl({ ...signed, proxyBaseUrl: edge + suffix }), /mount/);
+    for (const invalidSource of [true, false]) {
+      // These are the credentials and the actual parent path that a misplaced
+      // slash after an empty query or fragment would otherwise select.
+      const mount = invalidSource ? 'https://library.example/group' : profile.source;
+      const response = await worker.fetch(new Request(mount + '/mediamanager-proxy/tickets', {
+        method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'viewer-session' },
+        body: JSON.stringify({ userId: 'viewer', itemId: 'movie', mediaSourceId: 'edition', playSessionId: 'playing', deviceId: 'device',
+          audioStreamIndex: 1, audioStreamIndices: [1, 2], directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } }),
+      }), {
+        PROXY_SIGNING_SECRET: SIGN_SECRET, ALLOWED_ORIGINS: origin, CLIENT_PROXY_PUBLIC_URL: invalidSource ? edge : edge + suffix,
+        CLIENT_PROXY_PROFILES: JSON.stringify([{ ...profile, source: invalidSource ? profile.source + suffix : profile.source }]),
+        async upstreamFetch() { requests++; return new Response(null, { status: 401 }); },
+      });
+      assert.equal(response.status, 503);
+    }
+  }
+  assert.equal(requests, 0);
+  const url = new URL(await buildSignedProxyUrl({ ...signed, proxyBaseUrl: edge + '%3F%23' }));
+  assert.equal(url.pathname, '/group/media%3F%23/stream');
+  const ticket = url.searchParams.get('ticket');
+  assert.ok(ticket);
+  assert.equal((await verifyProxyTicket(ticket, SIGN_SECRET)).url, signed.upstreamUrl);
+});
+
 test('profile issuer checks current source permissions and binds finite reads to the active grant, edition and player origin', async () => {
   const source = 'https://library.example/emby/', origin = 'https://player.example';
   const profile = { source, userId: 'viewer', revision: 'approval-1' };
@@ -482,7 +514,7 @@ test('HMAC-SHA256 ticket signing, verification, tamper detection, and AES-256-GC
 
 test('SSRF private and loopback hostname classifier blocks RFC1918, loopback, link-local, and IPv6 ULA', () => {
   for (const blocked of [
-    'localhost', 'api.localhost', 'nas.local', 'db.internal',
+    'localhost', 'api.localhost', 'nas.local', 'db.internal', 'localhost.', 'api.localhost.', 'NAS.Local.', 'db.internal.',
     '127.0.0.1', '10.0.0.5', '172.16.0.1', '172.31.255.255', '192.168.1.50',
     '169.254.169.254', '100.64.10.2', '0.0.0.0',
     '::1', '[::1]', '[fe80::1]', '[fd12:3456::1]', '[::ffff:127.0.0.1]',
@@ -490,7 +522,7 @@ test('SSRF private and loopback hostname classifier blocks RFC1918, loopback, li
     assert.equal(isPrivateOrLoopbackHost(blocked), true, `Expected ${blocked} to be blocked`);
   }
 
-  for (const allowed of ['cdn.example.com', '1.1.1.1', '93.184.216.34', '172.32.0.1', '[2606:4700:4700::1111]']) {
+  for (const allowed of ['cdn.example.com', 'cdn.example.com.', '1.1.1.1', '93.184.216.34', '172.32.0.1', '[2606:4700:4700::1111]']) {
     assert.equal(isPrivateOrLoopbackHost(allowed), false, `Expected ${allowed} to be allowed`);
   }
 });
