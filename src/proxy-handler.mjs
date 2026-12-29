@@ -392,6 +392,10 @@ export function createProxyFetchHandler() {
     const stripMode = ticket.mode ?? 'redirect-proxy';
     outHeaders.set('Cache-Control', 'private, no-store');
     outHeaders.set('X-Stream-Strip-Mode', stripMode);
+    // Date and Last-Modified describe the same origin clock. A later relay
+    // clock could make a recent edit look old enough for an If-Range retry.
+    const sourceDate = mediaModificationDate(upstreamRes.headers.get('Date'));
+    if (sourceDate) outHeaders.set('Date', sourceDate);
     const contentRange = upstreamRes.headers.get('Content-Range');
     if (upstreamRes.status === 416 && !clientRange?.includes(',')) {
       // Upstream error documents can include private storage details. Keep only the verified length.
@@ -476,6 +480,7 @@ export function createProxyFetchHandler() {
     outHeaders.delete('Accept-Ranges');
     outHeaders.delete('ETag');
     outHeaders.delete('Last-Modified');
+    outHeaders.delete('Date');
     if (windowBounds && contentRange) outHeaders.set('X-Stream-Window-Range', contentRange);
     if (layout === 'sparse') outHeaders.set('X-Stream-Window-Layout', layout);
     if (expected !== undefined) outHeaders.set('X-Stream-Raw-Bytes', String(expected));

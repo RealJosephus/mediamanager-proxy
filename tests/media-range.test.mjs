@@ -368,6 +368,32 @@ test('a late redirect cannot start another read after disconnect and slow cleanu
   }
 });
 
+test('raw requests retain the final source clock beside Last-Modified', async t => {
+  const secret = 'range-source-date-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  const modified = 'Sun, 06 Nov 1994 08:49:37 GMT', sent = 'Sun, 06 Nov 1994 08:49:38 GMT';
+  for (const method of ['GET', 'HEAD']) for (const status of [200, 206, 416]) {
+    const headers = new Headers();
+    if (status !== 200) headers.set('Range', status === 206 ? 'bytes=1-' : 'bytes=3-');
+    const result = await handle(new Request(address, { method, headers, signal: t.signal }), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async url => {
+        if (String(url).endsWith('/video')) return new Response(null, { status: 302, headers: { Location: '/final', Date: modified } });
+        const body = status === 206 ? 'bc' : 'abc';
+        const reply = new Headers({ Date: sent, 'Last-Modified': modified, 'Content-Length': String(body.length) });
+        if (status !== 200) reply.set('Content-Range', status === 206 ? 'bytes 1-2/3' : 'bytes */3');
+        return new Response(method === 'HEAD' ? null : body, { status, headers: reply });
+      },
+    });
+    assert.equal(result.status, status);
+    assert.equal(result.headers.get('Date'), sent);
+    assert.equal(result.headers.get('Last-Modified'), modified);
+    assert.equal(await result.text(), method === 'HEAD' || status === 416 ? '' : status === 206 ? 'bc' : 'abc');
+  }
+});
+
 test('single range checks retain exact offsets above 2^53 and handle suffixes and EOF clipping', () => {
   const headers = new Headers({ 'Content-Range': 'bytes 9007199254740993-9007199254740995/9007199254740996' });
   assert.equal(mediaRangeLength('bytes=9007199254740993-', null, headers), 3n);
