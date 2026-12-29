@@ -417,12 +417,20 @@ test('Matroska aliases require one exact edition with supported embedded video a
     assert.equal(response.status, 200);
     assert.deepEqual((await response.json()).audioStreamIndices, [1, 3]);
   }
+  const alias = 'AB012345-6789-4ABC-8DEF-0123456789AB';
+  for (const Type of ['Grouping', 1, 'Default', 0]) {
+    const response = await mint([{ Id: 'other', Type: 'Placeholder' }, { ...edition, Type, IsPlaceholder: false }]);
+    assert.equal(response.status, 200);
+    assert.deepEqual((await response.json()).audioStreamIndices, [1, 3]);
+  }
+  const ineligible = [{ RequiresOpening: true }, { RequiresClosing: true }, { IsInfiniteStream: true },
+    { LiveStreamId: 'opened', RequiresClosing: false }, { IsPlaceHolder: true }, { IsPlaceholder: true },
+    { IsPlaceholder: true, IsPlaceHolder: false }, { Type: 'Placeholder' }, { Type: 'PLACEHOLDER' },
+    { Type: 'PlaceHolder ' }, { Type: 2 }, { Type: '2' }];
   for (const denied of [
-    [edition, { ...edition, Id: 'AB012345-6789-4ABC-8DEF-0123456789AB' }],
+    [edition, { ...edition, Id: alias }],
     [{ ...edition, Id: Id.toUpperCase() }],
-    ...[{ RequiresOpening: true }, { RequiresClosing: true }, { IsInfiniteStream: true },
-      { LiveStreamId: 'opened', RequiresClosing: false }, { IsPlaceHolder: true }, { Type: 'Placeholder' }, { Type: 'PLACEHOLDER' }]
-      .map(state => [{ ...edition, ...state }]),
+    ...ineligible.flatMap(state => [[{ ...edition, ...state }], [edition, { Id, ...state }], [{ Id: alias, ...state }, edition]]),
     ...['webm', 'notmkv,webm', 'mkv2', ['mkv'], null].map(Container => [{ ...edition, Container }]),
     ...[[cover, first, selected], [{ ...video, IsExternal: true }, first, selected],
       [{ ...video, Codec: 'av1' }, first, selected], [video, first, { ...selected, Codec: 'aac' }]]

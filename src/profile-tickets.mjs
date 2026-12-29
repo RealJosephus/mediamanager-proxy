@@ -15,8 +15,8 @@ const playerAgents = {
 /** @typedef {{Type?: string, Index?: number, Codec?: string, IsAttachedPic?: boolean, IsEncrypted?: boolean, IsExternal?: boolean}} MediaStream */
 /**
  * @typedef {{
- *   Id?: string, Type?: string, SupportsDirectPlay?: boolean, RequiresOpening?: boolean, RequiresClosing?: boolean,
- *   IsInfiniteStream?: boolean, LiveStreamId?: string, IsPlaceHolder?: boolean,
+ *   Id?: string, Type?: string | number, SupportsDirectPlay?: boolean, RequiresOpening?: boolean, RequiresClosing?: boolean,
+ *   IsInfiniteStream?: boolean, LiveStreamId?: string, IsPlaceHolder?: boolean, IsPlaceholder?: boolean,
  *   IsEncrypted?: boolean, DrmInfos?: unknown[], Container?: string, MediaStreams?: MediaStream[]
  * }} MediaSource
  */
@@ -27,6 +27,17 @@ const playerAgents = {
 function editionKey(id) {
   return typeof id === 'string' && /^(?:[a-f\d]{32}|[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12})$/iu.test(id)
     ? id.replaceAll('-', '').toLowerCase() : id;
+}
+
+/** A tuner can already be open when PlaybackInfo is rechecked. Only its
+ * owning session can close it or follow a growing recording. Jellyfin's
+ * Grouping value (1) can be a real linked file, Placeholder (2) cannot.
+ * @param {MediaSource} source */
+function finiteEdition(source) {
+  const type = String(source.Type ?? '').trim().toLowerCase();
+  return source.SupportsDirectPlay === true && !source.RequiresOpening && !source.RequiresClosing
+    && !source.LiveStreamId && !source.IsInfiniteStream && !source.IsPlaceHolder && !source.IsPlaceholder
+    && type !== 'placeholder' && type !== '2';
 }
 
 /** Jellyfin can report "mkv,webm" and FFprobe can report
@@ -234,10 +245,13 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
       body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [selected.directPlayProfile] } }) });
     if (!Array.isArray(result?.MediaSources)) return reject(403);
     const key = editionKey(selected.mediaSourceId);
+    // A placeholder with the same ID still makes the static URL ambiguous.
     const matches = result.MediaSources.filter(row => editionKey(row?.Id) === key);
     if (matches.length !== 1 || matches[0].Id !== selected.mediaSourceId) return reject(403);
     const [source] = matches;
-    const streams = Array.isArray(source?.MediaStreams) ? source.MediaStreams : [];
+    if (result.ErrorCode || !finiteEdition(source) || source.IsEncrypted || source.DrmInfos?.length
+      || !matroskaContainer(source.Container)) return reject(403);
+    const streams = Array.isArray(source.MediaStreams) ? source.MediaStreams : [];
     if (streams.some(s => !s || typeof s.Type !== 'string')) return reject(403);
     const audio = streams.filter(s => s.Type === 'Audio' && !s.IsExternal);
     if (audio.some(s => !Number.isSafeInteger(s.Index))) return reject(403);
@@ -245,12 +259,7 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     const embedded = new Set(audioStreamIndices);
     const video = streams.find(s => s.Type === 'Video' && !s.IsExternal && !s.IsAttachedPic);
     const chosen = audio.find(s => s.Index === selected.audioStreamIndex);
-    // A tuner can already be open when PlaybackInfo is rechecked. Only
-    // its owning session can close it or follow a growing recording.
-    if (result.ErrorCode || source?.SupportsDirectPlay !== true || source.RequiresOpening || source.RequiresClosing
-      || source.LiveStreamId || source.IsInfiniteStream || source.IsPlaceHolder || String(source.Type).toLowerCase() === 'placeholder'
-      || source.IsEncrypted || source.DrmInfos?.length || !matroskaContainer(source.Container)
-      || streams.some(s => s.IsEncrypted) || !matchesCodec(video, selected.directPlayProfile.VideoCodec)
+    if (streams.some(s => s.IsEncrypted) || !matchesCodec(video, selected.directPlayProfile.VideoCodec)
       || !matchesCodec(chosen, selected.directPlayProfile.AudioCodec)
       || streams.some(s => (s.IsExternal || s.Type !== 'Audio') && s.Index !== undefined && embedded.has(s.Index))
       || audioStreamIndices.length !== selected.audioStreamIndices.length
