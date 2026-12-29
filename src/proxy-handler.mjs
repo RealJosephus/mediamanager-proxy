@@ -1,7 +1,8 @@
 // @ts-check
 
-import { confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform, matchesMediaValidator,
-  isByteRangeEnvelope, mediaModificationDate, mediaRangeLength, mediaResponseBody, singleByteRange } from './media-range.mjs';
+import { byteRangeEnvelope, confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform,
+  matchesMediaValidator, mediaModificationDate, mediaRangeLength, mediaResponseBody, singleByteRange } from './media-range.mjs';
+import { multipartMediaBody } from './multipart-ranges.mjs';
 import { stripMatroskaBody } from './ebml-strip.mjs';
 import { validWindowLength } from './matroska-elements.mjs';
 import { maxSelection, trackNumber } from './track-selection.mjs';
@@ -430,11 +431,11 @@ export function createProxyFetchHandler() {
     }
     let rangeLength;
     const type = upstreamRes.headers.get('Content-Type');
-    const multipart = upstreamRes.status === 206 && !bounds && isByteRangeEnvelope(clientRange, type);
+    const multipart = upstreamRes.status === 206 && !bounds && byteRangeEnvelope(clientRange, type);
     // A 200 response may be a replacement after an If-Range mismatch. It
     // still has to identify one file before we relay its version headers.
-    if ((upstreamRes.status === 200 || multipart) &&
-      !matchesMediaValidator(upstreamRes.status === 206 ? clientIfRange : null, upstreamRes.headers)) {
+    if (multipart && declared === 0n || (upstreamRes.status === 200 || multipart)
+      && !matchesMediaValidator(upstreamRes.status === 206 ? clientIfRange : null, upstreamRes.headers)) {
       discard();
       return new Response(null, { status: 502, headers: corsHeaders });
     }
@@ -467,7 +468,8 @@ export function createProxyFetchHandler() {
       outHeaders.set('X-Stream-Stripped-Bytes', '0');
       if (request.method === 'HEAD') discard();
       const source = request.method === 'HEAD' ? null : upstreamRes.body;
-      const body = source && expected !== undefined ? exactMediaBody(source, expected) : source;
+      const bytes = source && expected !== undefined ? exactMediaBody(source, expected) : source;
+      const body = bytes && multipart ? multipartMediaBody(bytes, multipart, upstreamRes.headers) : bytes;
       return new Response(body && mediaResponseBody(body, request.signal, transport), {
         status: upstreamRes.status,
         headers: outHeaders,

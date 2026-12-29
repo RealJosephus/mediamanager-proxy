@@ -39,6 +39,15 @@ media.set(audioOnly, leading - audioOnly.length);
 media.set(cluster, leading);
 const bounds = leading + '-' + (leading + cluster.length - 1);
 const validator = '"origin-v1"';
+const multipartRange = 'bytes=400-843,-127';
+const multipartType = 'multipart/byteranges; boundary=media';
+const multipart = Buffer.concat([
+  Buffer.from('--media\r\nContent-Range: bytes 400-843/' + media.length + '\r\n\r\n'),
+  media.subarray(400, 844),
+  Buffer.from('\r\n--media\r\nContent-Range: bytes ' + (media.length - 127) + '-' + (media.length - 1) + '/' + media.length + '\r\n\r\n'),
+  media.subarray(-127),
+  Buffer.from('\r\n--media--\r\n'),
+]);
 
 for (const { runtime, executable, args } of listeners) {
   test(runtime + ' streams the packaged listener with sealed headers, native ranges and cancellable Cluster windows',
@@ -61,6 +70,13 @@ for (const { runtime, executable, args } of listeners) {
         }
         if (beyond) {
           response.writeHead(416, { 'Content-Range': 'bytes */' + media.length, ETag: validator }).end('private diagnostics');
+          return;
+        }
+        if (request.headers.range === multipartRange) {
+          response.writeHead(206, { 'Content-Type': multipartType, 'Content-Length': multipart.length, ETag: validator });
+          if (request.method === 'HEAD') { response.end(); return; }
+          response.write(multipart.subarray(0, 3));
+          response.end(multipart.subarray(3));
           return;
         }
         if (!range) { response.writeHead(400).end(); return; }
@@ -144,6 +160,12 @@ for (const { runtime, executable, args } of listeners) {
         assert.equal(end.status, 416);
         assert.equal(end.headers.get('Content-Range'), 'bytes */' + media.length);
         assert.equal(await end.text(), '');
+        const parts = await fetch(url, { method, signal, headers: { ...headers, Range: multipartRange } });
+        assert.equal(parts.status, 206);
+        assert.equal(parts.headers.get('Content-Type'), multipartType);
+        assert.equal(parts.headers.get('Content-Length'), String(multipart.length));
+        assert.equal(parts.headers.get('ETag'), validator);
+        assert.deepEqual(Buffer.from(await parts.arrayBuffer()), method === 'HEAD' ? Buffer.alloc(0) : multipart);
       }
       for (const method of ['GET', 'HEAD']) for (const range of ['bytes=400-843', 'bytes=400-610,600-843']) {
         const response = await fetch(url, { method, signal, headers: { ...headers, Range: range } });
@@ -230,7 +252,7 @@ for (const { runtime, executable, args } of listeners) {
         });
         signal.throwIfAborted();
       }
-      // Six native reads, four indexed windows and one successful redirect target.
-      assert.equal(requests, 11 + finish.size + abandoned.size);
+      // Eight native reads, four indexed windows and one successful redirect target.
+      assert.equal(requests, 13 + finish.size + abandoned.size);
     });
 }
