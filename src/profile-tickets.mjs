@@ -15,7 +15,8 @@ const playerAgents = {
 /** @typedef {{Type?: string, Index?: number, Codec?: string, IsAttachedPic?: boolean, IsEncrypted?: boolean, IsExternal?: boolean}} MediaStream */
 /**
  * @typedef {{
- *   Id?: string, SupportsDirectPlay?: boolean, RequiresOpening?: boolean, IsInfiniteStream?: boolean,
+ *   Id?: string, Type?: string, SupportsDirectPlay?: boolean, RequiresOpening?: boolean, RequiresClosing?: boolean,
+ *   IsInfiniteStream?: boolean, LiveStreamId?: string, IsPlaceHolder?: boolean,
  *   IsEncrypted?: boolean, DrmInfos?: unknown[], Container?: string, MediaStreams?: MediaStream[]
  * }} MediaSource
  */
@@ -101,18 +102,32 @@ async function readJson(message, signal, limit) {
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let bytes = 0, json = '';
   try {
+    // Fetch reports the wire length even when it decodes JSON for us.
+    // Always count decoded bytes, and check the wire extent for identity.
+    const length = (message.headers.get('Content-Encoding') ?? 'identity').toLowerCase() === 'identity'
+      ? message.headers.get('Content-Length') : null;
+    if (length !== null && (!/^\d+$/u.test(length) || Number(length) > limit)) throw Error();
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
       bytes += value.byteLength;
-      if (bytes > limit) throw Error();
+      if (bytes > limit || length !== null && bytes > Number(length)) throw Error();
       json += decoder.decode(value, { stream: true });
     }
     signal.throwIfAborted();
+    if (length !== null && bytes !== Number(length)) throw Error();
     return JSON.parse(json + decoder.decode());
   } finally {
     void reader.cancel().catch(() => undefined);
     reader.releaseLock();
+  }
+}
+
+class ProfileDenied extends Error {
+  /** @param {number} status */
+  constructor(status) {
+    super();
+    this.status = status;
   }
 }
 
@@ -168,7 +183,27 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     Authorization: `MediaBrowser Client="MediaManager Proxy", DeviceId="${selected.deviceId}", Token="${token}"`,
     'X-Emby-Token': token,
   };
-  const options = { headers: auth, redirect: /** @type {const} */ ('manual'), credentials: /** @type {const} */ ('omit'), signal };
+  // A ticket renews an existing login and playback decision. A partial
+  // document can contain valid JSON without the entire policy or track list.
+  /** @param {URL} url @param {RequestInit} [init] */
+  async function check(url, init) {
+    if (!stillApproved()) throw new ProfileDenied(403);
+    const transport = new AbortController();
+    const lifetime = AbortSignal.any([signal, transport.signal]);
+    try {
+      const response = await fetchForRequest(fetchImpl, url, {
+        headers: auth, ...init, redirect: 'manual', credentials: 'omit', cache: 'no-store', signal: lifetime,
+      });
+      if (response.status !== 200 || response.redirected || response.headers.has('Content-Range')) {
+        discardResponse(response);
+        throw new ProfileDenied(response.status === 401 ? 401 : 403);
+      }
+      return await readJson(response, lifetime, 8 * 1024 * 1024);
+    } catch (reason) {
+      transport.abort();
+      throw reason;
+    }
+  }
   try {
     let userPath = 'Users/Me';
     if (profile.kind === 'emby') {
@@ -177,21 +212,15 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
       const device = await profileSessionDeviceId(profile.source, token, env.PROXY_SIGNING_SECRET);
       const sessionsUrl = new URL('Sessions', profile.source);
       sessionsUrl.searchParams.set('DeviceId', device);
-      if (!stillApproved()) return reject(403);
-      const sessions = await fetchForRequest(fetchImpl, sessionsUrl, { ...options, headers: {
+      const rows = await check(sessionsUrl, { headers: {
         'X-Emby-Token': token,
         'X-Emby-Authorization': `MediaBrowser Client="MediaManager Proxy", Device="MediaManager Proxy", DeviceId="${device}", Version="1"`,
       } });
-      if (!sessions.ok) { discardResponse(sessions); return reject(sessions.status === 401 ? 401 : 403); }
-      const rows = await readJson(sessions, options.signal, 8 * 1024 * 1024);
       if (!Array.isArray(rows) || rows.length !== 1 || rows[0]?.DeviceId !== device
         || rows[0]?.Client !== 'MediaManager Proxy' || rows[0]?.UserId !== profile.userId) return reject(403);
       userPath = 'Users/' + profile.userId;
     }
-    if (!stillApproved()) return reject(403);
-    const me = await fetchForRequest(fetchImpl, new URL(userPath, profile.source), options);
-    if (!me.ok) { discardResponse(me); return reject(me.status === 401 ? 401 : 403); }
-    const user = await readJson(me, options.signal, 8 * 1024 * 1024);
+    const user = await check(new URL(userPath, profile.source));
     if (user.Id !== profile.userId || user.Policy?.IsDisabled || user.Policy?.EnableMediaPlayback !== true
       || user.Policy.EnableRemoteAccess === false) return reject(403);
     // Check this edition from the proxy egress with the player's actual direct-play profile.
@@ -200,12 +229,9 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     info.search = new URLSearchParams({ UserId: profile.userId, MediaSourceId: selected.mediaSourceId,
       IsPlayback: 'true', AutoOpenLiveStream: 'false', EnableDirectPlay: 'true', EnableDirectStream: 'false',
       EnableTranscoding: 'false', AudioStreamIndex: String(selected.audioStreamIndex) }).toString();
-    if (!stillApproved()) return reject(403);
-    const permission = await fetchForRequest(fetchImpl, info, { ...options, method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [selected.directPlayProfile] } }) });
-    if (!permission.ok) { discardResponse(permission); return reject(permission.status === 401 ? 401 : 403); }
     /** @type {{ErrorCode?: string, MediaSources?: MediaSource[]}} */
-    const result = await readJson(permission, options.signal, 8 * 1024 * 1024);
+    const result = await check(info, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ DeviceProfile: { DirectPlayProfiles: [selected.directPlayProfile] } }) });
     if (!Array.isArray(result?.MediaSources)) return reject(403);
     const key = editionKey(selected.mediaSourceId);
     const matches = result.MediaSources.filter(row => editionKey(row?.Id) === key);
@@ -219,7 +245,10 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     const embedded = new Set(audioStreamIndices);
     const video = streams.find(s => s.Type === 'Video' && !s.IsExternal && !s.IsAttachedPic);
     const chosen = audio.find(s => s.Index === selected.audioStreamIndex);
-    if (result.ErrorCode || source?.SupportsDirectPlay !== true || source.RequiresOpening || source.IsInfiniteStream
+    // A tuner can already be open when PlaybackInfo is rechecked. Only
+    // its owning session can close it or follow a growing recording.
+    if (result.ErrorCode || source?.SupportsDirectPlay !== true || source.RequiresOpening || source.RequiresClosing
+      || source.LiveStreamId || source.IsInfiniteStream || source.IsPlaceHolder || String(source.Type).toLowerCase() === 'placeholder'
       || source.IsEncrypted || source.DrmInfos?.length || !matroskaContainer(source.Container)
       || streams.some(s => s.IsEncrypted) || !matchesCodec(video, selected.directPlayProfile.VideoCodec)
       || !matchesCodec(chosen, selected.directPlayProfile.AudioCodec)
@@ -231,14 +260,14 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     media.search = new URLSearchParams({ Static: 'true', MediaSourceId: selected.mediaSourceId,
       DeviceId: selected.deviceId, PlaySessionId: selected.playSessionId }).toString();
     const now = env.nowEpochSeconds?.() ?? Math.floor(Date.now() / 1000);
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     if (!stillApproved()) return reject(403);
     const endpoint = await buildSignedProxyUrl({ proxyBaseUrl: new URL('.', config.stream).href, upstreamUrl: media.href,
       upstreamHeaders: { ...auth, 'User-Agent': playerAgents[profile.kind ?? 'jellyfin'] },
       profileGrant: currentGrant, mode: 'client-proxy', origin, nowEpochSeconds: now, ttlSeconds,
       signingSecret: env.PROXY_SIGNING_SECRET, sealingSecret: env.PROXY_SEALING_SECRET });
-    options.signal.throwIfAborted();
+    signal.throwIfAborted();
     if (!stillApproved()) return reject(403);
     return Response.json({ endpoint, audioStreamIndices, expiresAtMs: (now + ttlSeconds) * 1000 }, { headers });
-  } catch { return reject(502); }
+  } catch (reason) { return reject(reason instanceof ProfileDenied ? reason.status : 502); }
 }

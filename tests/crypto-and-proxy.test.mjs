@@ -165,6 +165,66 @@ test('issuer disconnects and revoked approvals stop account and playback reads e
   }
 });
 
+test('a ticket requires fresh and complete session, policy and playback documents', async () => {
+  const source = 'https://library.example/emby/', origin = 'https://player.example';
+  const headers = { Origin: origin, 'Content-Type': 'application/json', 'X-Emby-Token': 'user-session' };
+  const selection = { userId: 'viewer', itemId: 'movie', mediaSourceId: 'edition', playSessionId: 'playing', deviceId: 'device',
+    audioStreamIndex: 1, audioStreamIndices: [1, 2], directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } };
+  const edition = { Id: 'edition', SupportsDirectPlay: true, Container: 'mkv',
+    MediaStreams: [{ Type: 'Video', Index: 0 }, { Type: 'Audio', Index: 1 }, { Type: 'Audio', Index: 2 }] };
+  for (const phase of ['session', 'policy', 'permission']) for (const failure of [
+    'accepted', 'partial', 'range', 'short', 'long', 'oversized', 'decoded', 'complete',
+  ]) {
+    /** @type {string[]} */
+    const calls = [];
+    /** @type {AbortSignal[]} */
+    const signals = [];
+    const result = await worker.fetch(new Request(source + 'mediamanager-proxy/tickets', {
+      method: 'POST', headers, body: JSON.stringify(selection),
+    }), {
+      PROXY_SIGNING_SECRET: SIGN_SECRET, CLIENT_PROXY_PUBLIC_URL: 'https://edge.example/', ALLOWED_ORIGINS: origin,
+      CLIENT_PROXY_PROFILES: JSON.stringify([{ source, userId: 'viewer', revision: 'active', kind: 'emby' }]),
+      async upstreamFetch(input, init) {
+        assert.ok(init?.signal);
+        signals.push(init.signal);
+        const request = new Request(input, init);
+        assert.equal(request.cache, 'no-store');
+        assert.equal(request.credentials, 'omit');
+        assert.equal(request.redirect, 'manual');
+        const url = new URL(request.url);
+        const current = url.pathname.endsWith('/Sessions') ? 'session' :
+          url.pathname.endsWith('/Users/viewer') ? 'policy' : 'permission';
+        calls.push(current);
+        const json = JSON.stringify(current === 'session'
+          ? [{ UserId: 'viewer', DeviceId: url.searchParams.get('DeviceId'), Client: 'MediaManager Proxy' }]
+          : current === 'policy' ? { Id: 'viewer', Policy: { EnableMediaPlayback: true } } : { MediaSources: [edition] });
+        if (current !== phase) return new Response(json);
+        const response = new Headers();
+        let length = json.length;
+        if (failure === 'range') response.set('Content-Range', 'bytes 0-' + (length - 1) + '/' + (length + 1));
+        if (failure === 'decoded') response.set('Content-Encoding', 'gzip');
+        if (failure === 'short') length++;
+        if (failure === 'long' || failure === 'decoded') length--;
+        if (failure === 'oversized') length = 8 * 1024 * 1024 + 1;
+        response.set('Content-Length', String(length).padStart(6, '0'));
+        return new Response(json, { status: failure === 'partial' ? 206 : failure === 'accepted' ? 202 : 200, headers: response });
+      },
+    });
+    const phases = ['session', 'policy', 'permission'];
+    const valid = failure === 'complete' || failure === 'decoded';
+    const label = phase + ' ' + failure;
+    assert.deepEqual(calls, valid ? phases : phases.slice(0, phases.indexOf(phase) + 1), label);
+    assert.equal(signals.at(-1)?.aborted, !valid, label);
+    if (valid) {
+      assert.equal(result.status, 200, label);
+      assert.deepEqual((await result.json()).audioStreamIndices, selection.audioStreamIndices);
+    } else {
+      assert.equal(result.status, ['short', 'long', 'oversized'].includes(failure) ? 502 : 403, label);
+      assert.equal(await result.text(), '', label);
+    }
+  }
+});
+
 test('profile issuer checks current source permissions and binds finite reads to the active grant, edition and player origin', async () => {
   const source = 'https://library.example/emby/', origin = 'https://player.example';
   const profile = { source, userId: 'viewer', revision: 'approval-1' };
@@ -360,6 +420,9 @@ test('Matroska aliases require one exact edition with supported embedded video a
   for (const denied of [
     [edition, { ...edition, Id: 'AB012345-6789-4ABC-8DEF-0123456789AB' }],
     [{ ...edition, Id: Id.toUpperCase() }],
+    ...[{ RequiresOpening: true }, { RequiresClosing: true }, { IsInfiniteStream: true },
+      { LiveStreamId: 'opened', RequiresClosing: false }, { IsPlaceHolder: true }, { Type: 'Placeholder' }, { Type: 'PLACEHOLDER' }]
+      .map(state => [{ ...edition, ...state }]),
     ...['webm', 'notmkv,webm', 'mkv2', ['mkv'], null].map(Container => [{ ...edition, Container }]),
     ...[[cover, first, selected], [{ ...video, IsExternal: true }, first, selected],
       [{ ...video, Codec: 'av1' }, first, selected], [video, first, { ...selected, Codec: 'aac' }]]

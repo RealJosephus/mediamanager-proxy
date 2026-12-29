@@ -54,6 +54,8 @@ An edition can advertise a list of formats such as Jellyfin's `mkv,webm` or FFpr
 
 Reading the selection and checking the session, account and playback permission share a ten-second deadline, with an 8 MiB limit on each decoded JSON response. A player disconnect releases outstanding reads. A change to the approved profile, player origin or stream address during those checks prevents issuance. If authorization fails, the player retains its direct media path.
 
+The issuer requests a fresh, complete document for every check, including renewals. It rejects partial responses even if their payload parses as valid JSON. Placeholders, growing inputs and sources that require opening or closing stay with the media server. A completed recording becomes eligible when the server offers a finite DirectPlay edition without a live session.
+
 ## Updating the container runtime
 
 The [source lock](tools/third-party/node.json) binds the Alpine image digest to a Node commit and its bundled license. Use the full Node release commit and a digest-pinned image of the form `node:VERSION-alpine@sha256:DIGEST`. The preview checks the upstream version header and prints the license digest. Review the corresponding upstream license before updating.

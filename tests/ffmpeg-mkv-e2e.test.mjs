@@ -165,6 +165,7 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       sourceBytes.subarray(fontOffset, last + 1), Buffer.from('\r\n--mkv--\r\n'),
     ]);
 
+    let activeInput = false, playbackChecks = 0;
     const originServer = createServer((req, res) => {
       if (req.url?.startsWith('/api/')) {
         if (req.headers['x-emby-token'] !== 'viewer-session') { res.writeHead(401).end(); return; }
@@ -172,7 +173,9 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
           res.end(JSON.stringify({ Id: 'viewer', Policy: { EnableMediaPlayback: true } })); return;
         }
         if (req.url.startsWith('/api/Items/movie/PlaybackInfo?')) {
+          playbackChecks++;
           res.end(JSON.stringify({ MediaSources: [{ Id: 'edition', Container: info.format.format_name, SupportsDirectPlay: true,
+            ...(activeInput && { LiveStreamId: 'live-input', RequiresClosing: true }),
             MediaStreams: mediaStreams }] })); return;
         }
         if (!req.url.startsWith('/api/Videos/movie/stream?')) { res.writeHead(404).end(); return; }
@@ -324,12 +327,22 @@ test('real FFmpeg multi-track Matroska stripped over HTTP decodes losslessly via
       // Verify stitched Cues-aligned Cluster windows with dynamic audio-track switching mid-playback!
       const windows = findClusterWindows(sourceBytes);
       assert.ok(windows.length >= 2, 'Expected multiple Clusters in fixture');
-      const issued = await edge.dispatchFetch(source + 'mediamanager-proxy/tickets', {
+      const issuer = edge;
+      const requestTicket = () => issuer.dispatchFetch(source + 'mediamanager-proxy/tickets', {
         method: 'POST', headers: { Origin: playerOrigin, 'Content-Type': 'application/json', 'X-Emby-Token': 'viewer-session' },
         body: JSON.stringify({ itemId: 'movie', mediaSourceId: 'edition', userId: 'viewer', audioStreamIndex: 1, audioStreamIndices,
           playSessionId: 'playing', deviceId: 'test-device', directPlayProfile: { Container: 'mkv,matroska,webm', VideoCodec: 'h264', AudioCodec: 'flac,pcm_s24le' } }),
       });
+      // The server can expose a capture in progress and its finished
+      // library file with the same edition ID and embedded streams.
+      activeInput = true;
+      const following = await requestTicket();
+      assert.equal(following.status, 403);
+      assert.equal(await following.text(), '');
+      activeInput = false;
+      const issued = await requestTicket();
       assert.equal(issued.status, 200);
+      assert.equal(playbackChecks, 2);
       const approval = /** @type {{endpoint: string, audioStreamIndices: number[]}} */ (await issued.json());
       assert.deepEqual(approval.audioStreamIndices, audioStreamIndices);
       const { endpoint } = approval;
