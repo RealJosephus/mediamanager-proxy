@@ -11,6 +11,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { buildSignedProxyUrl, stripMatroskaClusterBuffer } from '../src/index.mjs';
 import { makeCluster, makeSimpleBlock, makeSubtitleBlockGroup } from './cluster-window.mjs';
+import { profileMount } from './profile-mount.mjs';
 
 const signingSecret = crypto.randomUUID(), sealingSecret = crypto.randomUUID();
 const player = 'https://player.example';
@@ -124,7 +125,8 @@ for (const { runtime, executable, args } of listeners) {
       assert.ok(address && typeof address !== 'string');
       const upstream = 'http://127.0.0.1:' + address.port;
       const entry = fileURLToPath(new URL(manifest.entryPoints[runtime], root));
-      const child = spawn(executable, [...args, entry], { cwd: root, env: { ...env, DENO_NO_UPDATE_CHECK: '1' } });
+      const mount = await profileMount(t);
+      const child = spawn(executable, [...args, entry], { cwd: root, env: { ...env, ...mount.config, DENO_NO_UPDATE_CHECK: '1' } });
       const exit = once(child, 'close');
       t.after(async () => { if (child.exitCode === null && !child.signalCode) child.kill(); await exit; });
       const log = createInterface({ input: child.stdout });
@@ -134,6 +136,7 @@ for (const { runtime, executable, args } of listeners) {
       assert.match(line, /^MediaManager Proxy \((node|deno|bun)\) listening on http:\/\/127\.0\.0\.1:\d+$/u, runtime + ' failed to start: ' + error);
       assert.ok(line.includes('(' + runtime + ')'), 'The listener must run on the selected runtime');
       const base = line.split(' ').pop() + '/library/';
+      await mount.verify(base);
       const signal = AbortSignal.any([t.signal, AbortSignal.timeout(25_000)]);
       const health = await fetch(base + 'health', { signal });
       assert.equal(health.status, 200);

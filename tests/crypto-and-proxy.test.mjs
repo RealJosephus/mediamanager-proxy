@@ -15,6 +15,7 @@ import {
 } from '../src/index.mjs';
 import { createNodeProxyServer } from '../src/node-server.mjs';
 import { makeCluster, makeElement } from './cluster-window.mjs';
+import { profileMount } from './profile-mount.mjs';
 import worker from '../src/worker.mjs';
 
 const SIGN_SECRET = 'test-signing-secret-32-chars-minimum!!';
@@ -731,6 +732,19 @@ test('disconnecting an active range cancels its source reader even when the orig
   assert.equal(next.headers.get('Content-Length'), '4');
   assert.deepEqual(new Uint8Array(await next.arrayBuffer()), new Uint8Array([8, 9, 10, 11]));
   assert.equal(releases, 1);
+});
+
+test('a mounted issuer and delivery path honor both source profiles and login revocation over HTTP', async t => {
+  const mount = await profileMount(t);
+  const proxy = createNodeProxyServer({ env: {
+    ...mount.config, PROXY_SIGNING_SECRET: SIGN_SECRET, PROXY_SEALING_SECRET: SEAL_SECRET,
+    ALLOW_PRIVATE_UPSTREAM: true, ALLOWED_ORIGINS: 'https://player.example',
+  } });
+  await new Promise(resolve => proxy.listen(0, '127.0.0.1', () => resolve(undefined)));
+  t.after(() => { proxy.closeAllConnections(); proxy.close(); });
+  const address = proxy.address();
+  assert.ok(address && typeof address === 'object');
+  await mount.verify('http://127.0.0.1:' + address.port);
 });
 
 test('Node HTTP server adapter handles streaming GET and HEAD requests end-to-end', async () => {
