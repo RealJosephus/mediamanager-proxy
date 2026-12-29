@@ -14,13 +14,26 @@ Extract the runtime archive, configure the environment below and run one of thes
 
 Node and Bun share the HTTP adapter to preserve `Content-Length` on streamed ranges. [Bun's `--bun` flag](https://bun.com/docs/runtime#bun) runs the script using Bun even with a Node shebang. The [Deno listener](https://docs.deno.com/api/deno/http-server/) forwards the incoming Request and streams the returned Response directly. For fixed origins, limit Deno network access to the listener and all approved upstream addresses. The runtime package contains no third-party JavaScript dependencies. Linux CI installs pinned runtime binaries separately and exercises the packaged entry points against an HTTP media origin.
 
+## Choose where MediaManager Server filters MKV tracks
+
+Filtering starts disabled. In the MediaManager source, open **Administration → Storage → MKV track filtering proxy**. Select **Built-in server proxy** and save to run the bundled filter in the server process. This option needs no separate listener, profile, signing key or additional port.
+
+To run the filter on another machine, deploy the listener above and configure a matching storage proxy profile on MediaManager Server.
+
+1. Set a random `PROXY_SIGNING_SECRET` on the listener. If you also set `PROXY_SEALING_SECRET`, use the same pair of keys in the server profile. Keep the keys on those two services.
+2. Register the proxy base URL, for example `https://edge.example.net/movies/`. Route `/movies/stream` and `/movies/health` to the listener. Preserve the request method, query, Range and If-Range. Allow the Web player origin for direct browser access.
+3. If media lives on the server's disk, set `--published-server-url` or `JELLYFIN_PublishedServerUrl` on MediaManager Server to an API root reachable by the proxy, including any mount path. The proxy uses a one-use grant to read each authorized range. For a trusted private network, see the private upstream setting below.
+4. Choose **External proxy** with that profile and save. Check the selected profile to verify that the listener accepts scoped MKV tickets. A successful ordinary delivery check alone cannot establish that capability.
+
+Compatible signed-in players receive the choice when they connect or when it changes. They apply it when preparing eligible multi-audio MKV originals. Selecting **Disabled** blocks subsequent window requests. The storage delivery profile and the server's outbound proxy remain independent.
+
+MediaManager administrators can check a delivery profile before activating it. Route `GET /health` on the same base path as `GET /stream`. Without a ticket this endpoint reports runtime availability. A signed check carries a sealed, random identifier under `https://check.mediamanager.invalid/` and returns that identifier in `X-Stream-Check` on a 204 response. Both services must agree on their signing and sealing keys. Checks never fetch an upstream, and the health endpoint rejects media tickets.
+
 ## Enable a Jellyfin or Emby profile
 
 The media-server operator mounts the ticket issuer at the media API origin. The player can then fetch the sealed ticket from that origin and use a separate host for media delivery. Both routes run the same proxy configuration.
 
 Use HTTPS directory URLs for profile mounts. HTTP is also accepted on loopback. Leave out credentials, queries and fragments, including empty `?` and `#` suffixes. Encode reserved characters in directory names as path data, such as `%3F` and `%23`. The SDK's `proxyBaseUrl` also expects a directory URL. The upstream media URL can still carry signed query parameters.
-
-MediaManager administrators can check a delivery profile before activating it. Route `GET /health` on the same base path as `GET /stream`. Without a ticket this endpoint reports runtime availability. A signed check carries a sealed, random identifier under `https://check.mediamanager.invalid/` and returns that identifier in `X-Stream-Check` on a 204 response. Both services must agree on their signing and sealing keys. Checks never fetch an upstream, and the health endpoint rejects media tickets.
 
 1. Set a random server-side `PROXY_SIGNING_SECRET` and `PROXY_SEALING_SECRET` on the issuer and stream service. For example, generate each value with `openssl rand -hex 32`.
 2. Set `CLIENT_PROXY_PUBLIC_URL` to the public stream base, for example `https://edge.example.net/movies/`. Route `/movies/stream` to this proxy, preserving the public Host, path and query.
