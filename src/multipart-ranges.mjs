@@ -71,7 +71,7 @@ function coverage(ranges, source) {
   };
 }
 
-/** Buffer only the MIME framing. Skip binary media by the verified byte
+/** Hold only the MIME framing. Skip binary media by the verified byte
  * count, without decoding it or searching for a boundary inside a frame.
  * @param {ReadableStream<Uint8Array>} body @param {Envelope} envelope @param {Headers} source */
 export function multipartMediaBody(body, envelope, source) {
