@@ -180,11 +180,12 @@ export async function issueProfileTicket(request, env, headers, allowedSource, s
     const issuer = new URL(issuerSuffix, row.source);
     return row.userId === selected.userId && issuer.host === url.host && issuer.pathname === url.pathname;
   });
-  if (!profile || !allowedSource(new URL(profile.source))) return reject(403);
-  const currentGrant = grant(profile), streamUrl = config.stream.href;
+  if (!profile) return reject(403);
+  const apiRoot = new URL(profile.source), currentGrant = grant(profile), streamUrl = config.stream.href;
+  if (!allowedSource(apiRoot)) return reject(403);
   function stillApproved() {
     const current = configuration(env);
-    return profileOriginAllowed(env, origin) && current.stream.href === streamUrl
+    return allowedSource(apiRoot) && profileOriginAllowed(env, origin) && current.stream.href === streamUrl
       && current.profiles.some(row => grant(row) === currentGrant);
   }
   const fetchImpl = env.upstreamFetch ?? fetch;

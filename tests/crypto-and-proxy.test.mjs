@@ -768,15 +768,16 @@ test('disconnecting an active range cancels its source reader even when the orig
 
 test('a mounted issuer and delivery path honor both source profiles and login revocation over HTTP', async t => {
   const mount = await profileMount(t);
-  const proxy = createNodeProxyServer({ env: {
+  const env = {
     ...mount.config, PROXY_SIGNING_SECRET: SIGN_SECRET, PROXY_SEALING_SECRET: SEAL_SECRET,
     ALLOW_PRIVATE_UPSTREAM: true, ALLOWED_ORIGINS: 'https://player.example',
-  } });
+  };
+  const proxy = createNodeProxyServer({ env });
   await new Promise(resolve => proxy.listen(0, '127.0.0.1', () => resolve(undefined)));
   t.after(() => { proxy.closeAllConnections(); proxy.close(); });
   const address = proxy.address();
   assert.ok(address && typeof address === 'object');
-  await mount.verify('http://127.0.0.1:' + address.port);
+  await mount.verify('http://127.0.0.1:' + address.port, env);
 });
 
 test('Node HTTP server adapter handles streaming GET and HEAD requests end-to-end', async () => {

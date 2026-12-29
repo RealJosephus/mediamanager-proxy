@@ -43,7 +43,7 @@ MediaManager administrators can check a delivery profile before activating it. R
    }
    ```
 
-   Use HTTPS on public routes. HTTP loopback is supported for local installs. Enable `ALLOW_PRIVATE_UPSTREAM=true` for explicitly trusted LAN installations that require private upstreams. Scope access logs on the stream route to the path so they omit bearer ticket queries. The issuer, stream service and media API should be excluded from shared response caching.
+   Scope access logs on the stream route to the path so they omit bearer ticket queries. The issuer, stream service and media API should be excluded from shared response caching.
 6. In the client connection form select **Use an operator-approved MKV proxy for Web playback on this account** and enter the stream base from step 2. For an existing slot, open **Sources → Web MKV proxy** under that account. **Turn off proxy** withdraws consent for subsequent reads. A new connection starts with the switch off.
 
 Apply the media API's ingress restrictions to the issuer location. The issuer accepts the account's existing session token on the source-origin POST. Jellyfin identifies the account through `Users/Me`. Emby identifies it through an issuer-owned device session, then supplies its policy through `Users/{Id}`. The issuer checks playback permission, remote access policy, and direct playback of the selected edition using the player's actual codec profile. It constructs the static media route itself. The stream service checks the signed ticket, current profile approval and browser origin on every request, then uses the sealed source token on the approved media route. Authenticated requests and window fetches reject redirects.
@@ -51,6 +51,8 @@ Apply the media API's ingress restrictions to the issuer location. The issuer ac
 The [HTTP mount test](tests/profile-mount.mjs) exercises both API roots and a separate delivery path on the packaged Node, Deno and Bun listeners. It checks preflight, issuance, sparse Cluster delivery and a revoked login against a local protocol fixture.
 
 Tickets last five minutes. During playback the player can renew the current stream through its owning slot. To revoke an operator approval, remove its row on **every serving instance** and reload the configuration. Use a new revision if the same profile is later approved again. Removing or rotating the row rejects already issued tickets on their next read. Revoking the source login also revokes access at the media API. An in-flight bounded read can finish.
+
+Private upstream access is disabled by default. Set `ALLOW_PRIVATE_UPSTREAM=true` only for trusted self-hosted networks. When an embedded listener reloads this setting, the next account check, playback check, media read or storage redirect uses the current policy.
 
 The issuer accepts up to 8 KiB of selection data. Include the selected `audioStreamIndex` and every embedded audio stream index in ascending order in `audioStreamIndices`. The issuer checks a unique edition and returns the verified list with each ticket. A changed or ambiguous list invalidates the mapping from stream indices to Matroska track numbers. External audio files do not contribute to the ordering.
 

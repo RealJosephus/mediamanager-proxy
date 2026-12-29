@@ -21,6 +21,8 @@ const delivery = '/delivery%23edge';
  * @param {import('node:test').TestContext} t */
 export async function profileMount(t) {
   let base = '', target = '', active = true;
+  /** @type {(() => void) | undefined} */
+  let onAccount;
   const token = crypto.randomUUID();
   /** @type {string[]} */
   const calls = [];
@@ -49,6 +51,7 @@ export async function profileMount(t) {
       return;
     }
     if (action === (emby ? 'Users/viewer' : 'Users/Me')) {
+      onAccount?.();
       res.end(JSON.stringify({ Id: 'viewer', Policy: { EnableMediaPlayback: true } }));
       return;
     }
@@ -79,8 +82,8 @@ export async function profileMount(t) {
     kind, source: base + path, userId: 'viewer', revision: 'active',
   }));
   const config = { CLIENT_PROXY_PUBLIC_URL: base + delivery, CLIENT_PROXY_PROFILES: JSON.stringify(profiles) };
-  /** @param {string} listener */
-  async function verify(listener) {
+  /** @param {string} listener @param {import('../src/proxy-handler.mjs').ProxyEnv} [embedded] */
+  async function verify(listener, embedded) {
     target = listener;
     const signal = AbortSignal.any([t.signal, AbortSignal.timeout(10000)]);
     for (const { kind, source } of profiles) {
@@ -99,6 +102,19 @@ export async function profileMount(t) {
           deviceId: 'device', audioStreamIndex: 1, audioStreamIndices: [1, 2],
           directPlayProfile: { Container: 'mkv', VideoCodec: 'h264', AudioCodec: 'flac' } }),
       });
+      const identity = kind === 'emby' ? ['Sessions', 'Users/viewer'] : ['Users/Me'];
+      if (embedded) {
+        // The account check already reached the LAN. A policy reload must
+        // prevent the next hop from presenting the same source credential.
+        onAccount = () => { embedded.ALLOW_PRIVATE_UPSTREAM = false; };
+        const denied = await mint();
+        assert.equal(denied.status, 403);
+        assert.equal(await denied.text(), '');
+        assert.deepEqual(calls, identity);
+        calls.length = 0;
+        onAccount = undefined;
+        embedded.ALLOW_PRIVATE_UPSTREAM = true;
+      }
       const issued = await mint();
       assert.equal(issued.status, 200, kind + ' ' + calls.join(', '));
       const { endpoint, audioStreamIndices } = await issued.json();
@@ -115,13 +131,20 @@ export async function profileMount(t) {
       assert.equal(response.headers.get('X-Stream-Strip-Mode'), 'client-proxy');
       const expected = stripMatroskaClusterBuffer(cluster, [1, 2, 4], { preserveOffsets: true }).output;
       assert.deepEqual(new Uint8Array(await response.arrayBuffer()), expected);
+      if (embedded) {
+        embedded.ALLOW_PRIVATE_UPSTREAM = 'false';
+        const blocked = await read();
+        assert.equal(blocked.status, 403);
+        await blocked.arrayBuffer();
+        assert.deepEqual(calls, [...identity, 'Items/movie/PlaybackInfo', media]);
+        embedded.ALLOW_PRIVATE_UPSTREAM = 'true';
+      }
       active = false;
       for (const denied of [await read(), await mint()]) {
         assert.equal(denied.status, 401);
         assert.equal(denied.headers.get('Cache-Control'), 'private, no-store');
         assert.equal(await denied.text(), '');
       }
-      const identity = kind === 'emby' ? ['Sessions', 'Users/viewer'] : ['Users/Me'];
       assert.deepEqual(calls, [...identity, 'Items/movie/PlaybackInfo', media, media, identity[0]]);
     }
   }

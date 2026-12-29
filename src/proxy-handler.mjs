@@ -166,18 +166,19 @@ function buildCorsHeaders(request, env, ticketBoundOrigin) {
   return headers;
 }
 
-/** @param {URL} url @param {boolean} allowPrivate */
-function allowedUpstream(url, allowPrivate) {
+/** @param {URL} url @param {ProxyEnv} env */
+function allowedUpstream(url, env) {
+  const allowPrivate = env.ALLOW_PRIVATE_UPSTREAM;
   return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password
-    && (allowPrivate || !isPrivateOrLoopbackHost(url.hostname));
+    && (allowPrivate === true || allowPrivate === 'true' || !isPrivateOrLoopbackHost(url.hostname));
 }
 
 /**
  * Validate each redirect before fetching it and restrict sealed headers to their original origin.
  * @param {typeof fetch} fetchImpl @param {URL} initial @param {Pick<Request, 'method' | 'signal'>} request
- * @param {Headers} headers @param {boolean} allowPrivate @param {boolean} profile
+ * @param {Headers} headers @param {ProxyEnv} env @param {boolean} profile
  */
-async function fetchUpstream(fetchImpl, initial, request, headers, allowPrivate, profile) {
+async function fetchUpstream(fetchImpl, initial, request, headers, env, profile) {
   let url = initial, forward = headers;
   for (let hop = 0; hop <= 5; hop++) {
     // Cancelling a response reader can start an asynchronous drain. Stop that
@@ -202,7 +203,7 @@ async function fetchUpstream(fetchImpl, initial, request, headers, allowPrivate,
       return { response, transport, discard };
     discard();
     const next = new URL(location, url);
-    if (!allowedUpstream(next, allowPrivate) || url.protocol === 'https:' && next.protocol !== 'https:') {
+    if (!allowedUpstream(next, env) || url.protocol === 'https:' && next.protocol !== 'https:') {
       throw new Error('Rejected upstream redirect.');
     }
     if (next.origin !== url.origin) {
@@ -238,8 +239,7 @@ export function createProxyFetchHandler() {
       const timer = setTimeout(() => deadline.abort(), 10000);
       try {
         const signal = AbortSignal.any([request.signal, deadline.signal]);
-        return await issueProfileTicket(request, env, corsPreflight, source =>
-          allowedUpstream(source, env.ALLOW_PRIVATE_UPSTREAM === true || env.ALLOW_PRIVATE_UPSTREAM === 'true'), signal);
+        return await issueProfileTicket(request, env, corsPreflight, source => allowedUpstream(source, env), signal);
       } finally { clearTimeout(timer); }
     }
 
@@ -300,10 +300,6 @@ export function createProxyFetchHandler() {
     if (!corsHeaders) {
       return new Response('Origin rejected by proxy policy.', { status: 403, headers: privateHeaders() });
     }
-    if (ticket.profileGrant && !profileTicketAllowed(request, env, ticket)) {
-      return new Response(null, { status: 403, headers: corsHeaders });
-    }
-
     let upstreamUrl;
     try {
       upstreamUrl = new URL(ticket.url);
@@ -312,11 +308,6 @@ export function createProxyFetchHandler() {
     }
     if (upstreamUrl.protocol !== 'http:' && upstreamUrl.protocol !== 'https:' || upstreamUrl.username || upstreamUrl.password) {
       return new Response('Unsupported upstream URL protocol.', { status: 400, headers: corsHeaders });
-    }
-
-    const allowPrivate = env.ALLOW_PRIVATE_UPSTREAM === true || env.ALLOW_PRIVATE_UPSTREAM === 'true';
-    if (!allowedUpstream(upstreamUrl, allowPrivate)) {
-      return new Response('Upstream private network host blocked by SSRF policy.', { status: 403, headers: corsHeaders });
     }
 
     const upstreamHeaders = new Headers();
@@ -334,6 +325,15 @@ export function createProxyFetchHandler() {
       } catch {
         return new Response('Failed to unseal upstream headers.', { status: 401, headers: corsHeaders });
       }
+    }
+
+    // An embedded listener can reload approvals while it is unsealing
+    // storage headers. Check the current policy before opening the read.
+    if (ticket.profileGrant && !profileTicketAllowed(request, env, ticket)) {
+      return new Response(null, { status: 403, headers: corsHeaders });
+    }
+    if (!allowedUpstream(upstreamUrl, env)) {
+      return new Response('Upstream private network host blocked by SSRF policy.', { status: 403, headers: corsHeaders });
     }
 
     let windowBounds = null;
@@ -388,7 +388,7 @@ export function createProxyFetchHandler() {
     let upstream;
     try {
       upstream = await fetchUpstream(fetchImpl, upstreamUrl, { method: request.method, signal },
-        upstreamHeaders, allowPrivate, !!ticket.profileGrant);
+        upstreamHeaders, env, !!ticket.profileGrant);
     } catch {
       return new Response('Upstream media origin unreachable.', { status: opening.signal.aborted ? 504 : 502, headers: corsHeaders });
     } finally { clearTimeout(timer); }

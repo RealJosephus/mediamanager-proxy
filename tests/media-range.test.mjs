@@ -177,6 +177,34 @@ test('signed media stays private across origins and keeps only the requested ran
   }
 });
 
+test('withdrawing private storage access stops the next redirect before another range opens', async () => {
+  const secret = 'signed-redirect-signing-key', source = 'https://storage.internal./media';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: source, signingSecret: secret, upstreamHeaders: { Authorization: 'Bearer sealed' } });
+  const handle = createProxyFetchHandler();
+  for (const method of ['GET', 'HEAD']) {
+    /** @type {Request[]} */
+    const calls = [];
+    /** @type {import('../src/proxy-handler.mjs').ProxyEnv} */
+    const env = {
+      PROXY_SIGNING_SECRET: secret, ALLOW_PRIVATE_UPSTREAM: true,
+      async upstreamFetch(target, init) {
+        calls.push(new Request(target, init));
+        env.ALLOW_PRIVATE_UPSTREAM = false;
+        return Response.redirect(source + '/final', 307);
+      },
+    };
+    const read = () => handle(new Request(address, { method, headers: { Range: 'bytes=1-3' } }), env);
+    const refused = await read();
+    assert.equal(refused.status, 502);
+    assert.equal(refused.headers.has('Location'), false);
+    assert.equal((await read()).status, 403);
+    assert.deepEqual(calls.map(request => request.url), [source]);
+    assert.equal(calls[0].headers.get('Authorization'), 'Bearer sealed');
+    assert.equal(calls[0].headers.get('Range'), 'bytes=1-3');
+  }
+});
+
 test('a transport that follows a redirect itself cannot supply unverified media', async () => {
   const secret = 'signed-redirect-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
