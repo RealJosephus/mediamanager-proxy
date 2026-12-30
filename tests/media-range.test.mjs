@@ -504,6 +504,44 @@ test('raw requests retain the final source clock beside Last-Modified', async t 
   }
 });
 
+test('only a validated open-ended resume can return a capped span before EOF', async t => {
+  const secret = 'range-capped-resume-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  const tag = '"source-2"', date = 'Sun, 06 Nov 1994 08:49:37 GMT';
+  for (const method of ['GET', 'HEAD']) for (const validator of [tag, date]) {
+    let offset = 2, bytes = '';
+    while (offset < 9) {
+      const request = new Request(address, { method, signal: t.signal,
+        headers: { Range: 'bytes=' + offset + '-', 'If-Range': validator } });
+      const end = Math.min(8, offset + 2);
+      const result = await handle(request, {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async (_url, init) => {
+          const headers = new Headers(init.headers);
+          assert.equal(headers.get('Range'), 'bytes=' + offset + '-');
+          assert.equal(headers.get('If-Range'), validator);
+          return new Response(method === 'HEAD' ? null : 'abcdefghi'.slice(offset, end + 1), { status: 206,
+            headers: { 'Content-Range': 'bytes ' + offset + '-' + end + '/9', ETag: tag, 'Last-Modified': date } });
+        },
+      });
+      assert.equal(result.status, 206);
+      assert.equal(result.headers.get('Content-Range'), 'bytes ' + offset + '-' + end + '/9');
+      assert.equal(result.headers.get('Content-Length'), String(end + 1 - offset));
+      bytes += await result.text();
+      offset = end + 1;
+    }
+    assert.equal(bytes, method === 'HEAD' ? '' : 'cdefghi');
+  }
+  const headers = new Headers({ 'Content-Range': 'bytes 2-4/9', ETag: tag });
+  for (const invalid of [null, '"other"', 'W/' + tag]) assert.equal(mediaRangeLength('bytes=2-', invalid, headers), undefined);
+  for (const invalid of ['bytes=2-8', 'bytes=1-', 'bytes=-7']) assert.equal(mediaRangeLength(invalid, tag, headers), undefined);
+  assert.equal(mediaRangeLength('bytes=2-', tag, headers, { exact: true }), undefined);
+  headers.set('Content-Range', 'bytes 2-4/*');
+  assert.equal(mediaRangeLength('bytes=2-', tag, headers), undefined);
+});
+
 test('single range checks retain exact offsets above 2^53 and handle suffixes and EOF clipping', () => {
   const headers = new Headers({ 'Content-Range': 'bytes 9007199254740993-9007199254740995/9007199254740996' });
   assert.equal(mediaRangeLength('bytes=9007199254740993-', null, headers), 3n);

@@ -279,7 +279,11 @@ export function mediaRangeLength(requested, validator, headers, { exact, require
     if (request[2]) {
       const last = BigInt(request[2]);
       if (end !== (!exact && total !== undefined && last >= total ? total - 1n : last)) return;
-    } else if (total === undefined || end !== total - 1n) return;
+    } else {
+      // Some storage services cap open-ended resumes. Only an If-Range
+      // match and a known file size let the reader request the next span.
+      if (total === undefined || (exact || validator == null) && end !== total - 1n) return;
+    }
   } else {
     if (total === undefined || end !== total - 1n) return;
     const suffix = BigInt(request[2]);
