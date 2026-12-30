@@ -57,9 +57,14 @@ export function requestBody(body, signal, readTimeout = 0, transport) {
   }
   return new ReadableStream({
     start(controller) {
-      // A transform can emit a prefix and then reject the rest of the same
-      // origin chunk. Release the fetch even if the player pauses on the prefix.
-      if (transport) void reader.closed?.catch(reason => transport.abort(reason));
+      // The decoder can pause on a prefix while the origin or a transform
+      // fails. Surface that failure without asking for another byte.
+      void reader.closed?.catch(reason => {
+        if (closed) return;
+        finish(false);
+        transport?.abort(reason);
+        controller.error(reason);
+      });
       abort = () => {
         finish(true, signal.reason);
         controller.error(signal.reason);
@@ -330,6 +335,15 @@ export function transformMediaBody(body, transform) {
     reader.releaseLock();
   }
   return new ReadableStream({
+    start(controller) {
+      // Propagate an asynchronous storage error through every paused layer.
+      // Normal EOF still needs a pull to flush and validate the final bytes.
+      void reader.closed?.catch(reason => {
+        if (closed) return;
+        finish(false);
+        controller.error(reason);
+      });
+    },
     async pull(controller) {
       let produced = false;
       const output = {

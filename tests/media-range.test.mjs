@@ -332,6 +332,55 @@ test('invalid Cluster data after a delivered prefix aborts fetch even if the dec
   await assert.rejects(reader.read(), /timestamp/);
 });
 
+test('a storage failure traverses paused range and track filters without another pull', { timeout: 5000 }, async t => {
+  const secret = 'range-abort-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret, keepTracks: [1] });
+  const handle = createProxyFetchHandler();
+  const cluster = makeCluster(0, [makeSimpleBlock(1, 0, 512, 0x11), makeSimpleBlock(2, 0, 256, 0x22)]);
+  for (const layout of ['raw', 'compact', 'sparse', 'whole']) {
+    const url = new URL(address);
+    const headers = new Headers();
+    const last = cluster.length - 1;
+    if (layout === 'raw') headers.set('Range', 'bytes=0-' + last);
+    else if (layout !== 'whole') url.searchParams.set('window', '0-' + last);
+    if (layout === 'sparse') url.searchParams.set('layout', 'sparse');
+    let pulls = 0;
+    /** @type {(reason: Error) => void} */
+    let fail = () => assert.fail('Storage did not start');
+    const storage = new ReadableStream({
+      start(controller) { fail = error => controller.error(error); },
+      pull(controller) { if (++pulls === 1) controller.enqueue(cluster.subarray(0, -4)); },
+    }, { highWaterMark: 0 });
+    /** @type {AbortSignal[]} */
+    const origins = [];
+    const response = await handle(new Request(url, { signal: t.signal, headers }), {
+      PROXY_SIGNING_SECRET: secret,
+      upstreamFetch: async (_target, options) => {
+        assert.ok(options?.signal);
+        origins.push(options.signal);
+        return new Response(storage, { status: layout === 'whole' ? 200 : 206, headers: {
+          'Content-Length': String(cluster.length),
+          ...(layout === 'whole' ? {} : { 'Content-Range': `bytes 0-${last}/${cluster.length}` }),
+        } });
+      },
+    });
+    assert.equal(response.status, layout === 'raw' ? 206 : 200);
+    assert.ok(response.body);
+    const reader = response.body.getReader();
+    assert.ok((await reader.read()).value?.length, layout);
+    const error = new Error('Storage reset during pause');
+    const failed = assert.rejects(reader.closed, reason => reason === error);
+    fail(error);
+    await failed;
+    assert.equal(pulls, 1, layout);
+    assert.equal(storage.locked, false, layout);
+    assert.equal(origins[0].reason, error, layout);
+    assert.equal(t.signal.aborted, false);
+    await assert.rejects(reader.read(), reason => reason === error);
+  }
+});
+
 test('a paused request neither pulls ahead nor waits on a stuck storage cancellation', { timeout: 5000 }, async () => {
   for (const waiting of [false, true]) {
     const lifetime = new AbortController();
