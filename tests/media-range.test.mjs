@@ -794,6 +794,7 @@ test('successful storage error documents cannot replace a movie or a byte range'
     upstreamUrl: 'https://media.example/video', signingSecret: secret });
   const handle = createProxyFetchHandler();
   for (const type of ['TEXT/HTML; charset=utf-8', 'text/xml', 'application/xhtml+xml', 'application/json',
+    'application/vnd.api+json; charset=UTF-8', 'text/json', 'video/mp4, Application/Storage.Error+JSON',
     'application/xml', 'application/problem+json', 'video/mp4, application/problem+xml; charset=utf-8']) {
     assert.equal(relay.isMediaErrorDocument(type), true);
     for (const method of ['GET', 'HEAD']) for (const status of [200, 206]) {

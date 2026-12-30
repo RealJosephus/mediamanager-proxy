@@ -122,7 +122,7 @@ export function hasMediaTransform(headers) {
  * even for a successful HEAD or range. Do not expose it as a media file.
  * @param {string | null | undefined} type */
 export function isMediaErrorDocument(type) {
-  return /(?:^|,)\s*(?:text\/(?:html|xml)|application\/(?:json|xml|xhtml\+xml|problem\+(?:json|xml)))(?=\s*[,;]|$)/iu.test(type ?? '');
+  return /(?:^|,)\s*(?:(?:application|text)\/(?:[^\s,;/]+\+)?json|text\/(?:html|xml)|application\/(?:xml|xhtml\+xml|problem\+xml))(?=\s*(?:[,;]|$))/iu.test(type ?? '');
 }
 
 /** @param {unknown} value */
