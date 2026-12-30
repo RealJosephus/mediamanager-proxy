@@ -47,6 +47,7 @@ const first = part('0-1/8', 'ab'), second = part('4-5/8', 'ef');
 test('multipart media preserves split MIME framing, binary payloads, suffixes and large offsets', async () => {
   for (const [range, document] of [
     ['bytes=0-1,4-5', first + second + end],
+    ['bytes=0-1,4-5', first.replace('video/x-matroska', 'video/x-matroska; note="video, text/html; preview"') + second + end],
     ['bytes=0-1,4-5', '\r\n' + second + first + end + ' \t\r\n'],
     ['bytes=0-1,4-5', 'preamble\r\n' + first + second + end + '\r\nepilogue'],
     ['bytes=0-1,4-5', part('4-5/*', 'ef') + part('0-1/*', 'ab') + end],

@@ -136,7 +136,10 @@ export function isAmbiguousMediaType(type) {
  * even for a successful HEAD or range. Do not expose it as a media file.
  * @param {string | null | undefined} type */
 export function isMediaErrorDocument(type) {
-  return /(?:^|,)\s*(?:(?:application|text)\/(?:[^\s,;/]+\+)?json|text\/(?:html|xml)|application\/(?:xml|xhtml\+xml|problem\+xml))(?=\s*(?:[,;]|$))/iu.test(type ?? '');
+  // Content negotiation metadata can quote other MIME types. Once the
+  // grammar proves this is a single field, only its own type matters.
+  const field = type?.includes('"') && !isAmbiguousMediaType(type) ? type.split(';', 1)[0] : type;
+  return /(?:^|,)\s*(?:(?:application|text)\/(?:[^\s,;/]+\+)?json|text\/(?:html|xml)|application\/(?:xml|xhtml\+xml|problem\+xml))(?=\s*(?:[,;]|$))/iu.test(field ?? '');
 }
 
 /** @param {unknown} value */

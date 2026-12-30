@@ -795,7 +795,8 @@ test('successful storage error documents cannot replace a movie or a byte range'
   const handle = createProxyFetchHandler();
   for (const type of ['TEXT/HTML; charset=utf-8', 'text/xml', 'application/xhtml+xml', 'application/json',
     'application/vnd.api+json; charset=UTF-8', 'text/json', 'video/mp4, Application/Storage.Error+JSON',
-    'application/xml', 'application/problem+json', 'video/mp4, application/problem+xml; charset=utf-8']) {
+    'application/xml', 'application/problem+json', 'video/mp4, application/problem+xml; charset=utf-8',
+    'video/mp4; note="source, preview", application/problem+json', 'text/html; note="source, video/mp4"']) {
     assert.equal(relay.isMediaErrorDocument(type), true);
     for (const method of ['GET', 'HEAD']) for (const status of [200, 206]) {
       let discarded = false;
@@ -828,6 +829,8 @@ test('raw reads distinguish joined Content-Type values from quoted codec paramet
     ['video/mp4, video/mp4', false], ['video/mp4; charset=utf-8, audio/aac', false],
     ['video/mp4; codecs="avc1,mp4a", application/octet-stream', false], ['video/mp4; codecs="avc1,mp4a', false],
     ['video/mp4; codecs="avc1,mp4a"; note="a\\",b"', true], ['video/mp4; profile=main', true],
+    ['video/mp4; note="original, text/html; preview"', true],
+    ['video/mp4; formats="video/mp4, application/problem+json, text/xml"; quality=high', true],
   ])) {
     assert.equal(relay.isAmbiguousMediaType(type), !valid);
     for (const status of [200, 206]) for (const method of ['GET', 'HEAD']) {
