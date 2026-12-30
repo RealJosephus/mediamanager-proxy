@@ -1,7 +1,7 @@
 // @ts-check
 
 import { byteRangeEnvelope, confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform,
-  matchesMediaValidator, mediaModificationDate, mediaRangeLength, mediaResponseBody, singleByteRange } from './media-range.mjs';
+  isMediaErrorDocument, matchesMediaValidator, mediaModificationDate, mediaRangeLength, mediaResponseBody, singleByteRange } from './media-range.mjs';
 import { multipartMediaBody } from './multipart-ranges.mjs';
 import { stripMatroskaBody } from './ebml-strip.mjs';
 import { validWindowLength } from './matroska-elements.mjs';
@@ -442,7 +442,7 @@ export function createProxyFetchHandler() {
     // Storage error pages can echo a signed URL, a filesystem path or credentials.
     // Preserve the status for playback recovery, but never relay the document.
     if (upstreamRes.status !== 206 && (ticket.profileGrant || upstreamRes.status !== 200)
-      || hasMediaTransform(upstreamRes.headers)) {
+      || hasMediaTransform(upstreamRes.headers) || isMediaErrorDocument(upstreamRes.headers.get('Content-Type'))) {
       discard();
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }

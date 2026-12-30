@@ -31,6 +31,7 @@ export {
   exactMediaBody,
   fetchForRequest,
   hasMediaTransform,
+  isMediaErrorDocument,
   matchesMediaValidator,
   mediaModificationDate,
   mediaRangeLength,

@@ -129,3 +129,4 @@ export declare function discardResponse(response: Response): void;
  * Supply a dedicated origin request controller to also abort the transport on cancellation or failure. */
 export declare function mediaResponseBody(body: MediaByteSource, signal: AbortSignal, transport?: AbortController): ReadableStream<Uint8Array>;
 export declare function hasMediaTransform(headers: Headers): boolean;
+export declare function isMediaErrorDocument(type: string | null | undefined): boolean;

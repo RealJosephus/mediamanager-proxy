@@ -118,6 +118,13 @@ export function hasMediaTransform(headers) {
     || transformHeaders.some(name => headers.has(name));
 }
 
+/** Some storage endpoints reply to expired links with a login or error page
+ * even for a successful HEAD or range. Do not expose it as a media file.
+ * @param {string | null | undefined} type */
+export function isMediaErrorDocument(type) {
+  return /(?:^|,)\s*(?:text\/(?:html|xml)|application\/(?:json|xml|xhtml\+xml|problem\+(?:json|xml)))(?=\s*[,;]|$)/iu.test(type ?? '');
+}
+
 /** @param {unknown} value */
 export function mediaModificationDate(value) {
   if (typeof value !== 'string') return;
@@ -261,7 +268,8 @@ export function mediaRangeLength(requested, validator, headers, { exact, require
   const actual = /^bytes (\d+)-(\d+)\/(\d+|\*)$/iu.exec(headers.get('Content-Range') ?? '');
   if (!request || !actual || !request[1] && !request[2]) return;
   if (!matchesMediaValidator(validator, headers)) return;
-  if (/(?:^|,)\s*multipart\//iu.test(headers.get('Content-Type') ?? '')) return;
+  const type = headers.get('Content-Type');
+  if (isMediaErrorDocument(type) || /(?:^|,)\s*multipart\//iu.test(type ?? '')) return;
   if ((headers.get('Content-Encoding') ?? 'identity').toLowerCase() !== 'identity') return;
   const start = BigInt(actual[1]), end = BigInt(actual[2]);
   const total = actual[3] === '*' ? undefined : BigInt(actual[3]);

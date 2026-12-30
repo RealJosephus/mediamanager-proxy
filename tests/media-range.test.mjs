@@ -750,6 +750,36 @@ test('a successful storage operation must actually supply a media representation
   }
 });
 
+test('successful storage error documents cannot replace a movie or a byte range', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  for (const type of ['TEXT/HTML; charset=utf-8', 'text/xml', 'application/xhtml+xml', 'application/json',
+    'application/xml', 'application/problem+json', 'video/mp4, application/problem+xml; charset=utf-8']) {
+    assert.equal(relay.isMediaErrorDocument(type), true);
+    for (const method of ['GET', 'HEAD']) for (const status of [200, 206]) {
+      let discarded = false;
+      const body = method === 'HEAD' ? null : new ReadableStream({
+        pull() { assert.fail('Read the storage error page'); }, cancel() { discarded = true; },
+      }, { highWaterMark: 0 });
+      const response = await handle(new Request(address, { method, headers: status === 206 ? { Range: 'bytes=8-11' } : {} }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(body, { status, headers: { 'Content-Type': type,
+          'Content-Length': '4', ETag: '"private"', ...(status === 206 && { 'Content-Range': 'bytes 8-11/16' }) } }),
+      });
+      assert.equal(response.status, 502);
+      assert.equal(response.headers.has('ETag'), false);
+      assert.equal(response.headers.has('Content-Range'), false);
+      assert.equal(await response.text(), '');
+      assert.equal(discarded, method === 'GET');
+    }
+  }
+  for (const type of [null, 'application/octet-stream', 'application/dash+xml', 'video/mp4', 'audio/aac', 'application/json-seq']) {
+    assert.equal(relay.isMediaErrorDocument(type), false);
+  }
+});
+
 test('a multipart body cannot supply a single range or an entire media file', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',

@@ -124,6 +124,7 @@ test('malformed, shifted, transformed or incomplete multipart reads cannot finis
     part('0-1/8', 'ab', 'ETag: "media-v2"\r\n') + second + end,
     part('0-1/8', 'ab', 'Last-Modified: Sun, 06 Nov 1994 08:49:36 GMT\r\n') + second + end,
     first + second.replace('Content-Range:', 'Range:') + end,
+    first + second.replace('video/x-matroska', 'application/problem+json') + end,
     first + second.replace('Content-Range:', '\nContent-Range:') + end,
     first + second.replace('Content-Range:', 'X-Text: ' + 'x'.repeat(16 * 1024) + '\r\nContent-Range:') + end,
   ]) {
