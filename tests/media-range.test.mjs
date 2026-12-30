@@ -519,7 +519,7 @@ test('only a validated open-ended resume can return a capped span before EOF', a
       const result = await handle(request, {
         PROXY_SIGNING_SECRET: secret,
         upstreamFetch: async (_url, init) => {
-          const headers = new Headers(init.headers);
+          const headers = new Headers(init?.headers);
           assert.equal(headers.get('Range'), 'bytes=' + offset + '-');
           assert.equal(headers.get('If-Range'), validator);
           return new Response(method === 'HEAD' ? null : 'abcdefghi'.slice(offset, end + 1), { status: 206,
