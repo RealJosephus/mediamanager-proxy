@@ -819,6 +819,35 @@ test('successful storage error documents cannot replace a movie or a byte range'
   }
 });
 
+test('raw reads distinguish joined Content-Type values from quoted codec parameters', async () => {
+  const secret = 'range-validation-signing-key';
+  const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',
+    upstreamUrl: 'https://media.example/video', signingSecret: secret });
+  const handle = createProxyFetchHandler();
+  for (const [type, valid] of /** @type {const} */ ([
+    ['video/mp4, video/mp4', false], ['video/mp4; charset=utf-8, audio/aac', false],
+    ['video/mp4; codecs="avc1,mp4a", application/octet-stream', false], ['video/mp4; codecs="avc1,mp4a', false],
+    ['video/mp4; codecs="avc1,mp4a"; note="a\\",b"', true], ['video/mp4; profile=main', true],
+  ])) {
+    assert.equal(relay.isAmbiguousMediaType(type), !valid);
+    for (const status of [200, 206]) for (const method of ['GET', 'HEAD']) {
+      const headers = new Headers({ 'Content-Type': type, 'Content-Length': '4', ETag: '"v1"' });
+      if (status === 206) {
+        headers.set('Content-Range', 'bytes 0-3/8');
+        assert.equal(relay.mediaRangeLength('bytes=0-3', null, headers), valid ? 4n : undefined);
+      }
+      const response = await handle(new Request(address, { method, headers: status === 206 ? { Range: 'bytes=0-3' } : {} }), {
+        PROXY_SIGNING_SECRET: secret,
+        upstreamFetch: async () => new Response(method === 'HEAD' ? null : Uint8Array.of(1, 2, 3, 4), { status, headers }),
+      });
+      assert.equal(response.status, valid ? status : 502, type);
+      assert.equal(response.headers.get('Content-Type'), valid ? type : null);
+      assert.equal(response.headers.has('ETag'), valid);
+      assert.equal((await response.arrayBuffer()).byteLength, valid && method === 'GET' ? 4 : 0);
+    }
+  }
+});
+
 test('a multipart body cannot supply a single range or an entire media file', async () => {
   const secret = 'range-validation-signing-key';
   const address = await buildSignedProxyUrl({ proxyBaseUrl: 'https://proxy.example',

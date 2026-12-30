@@ -118,6 +118,20 @@ export function hasMediaTransform(headers) {
     || transformHeaders.some(name => headers.has(name));
 }
 
+/** Content-Type is a singleton. Fetch joins duplicates with commas, but
+ * quoted parameters such as codecs and multipart boundaries can contain
+ * commas and escaped quotes. Missing types are common on object stores.
+ * @param {string | null | undefined} type */
+export function isAmbiguousMediaType(type) {
+  if (type == null) return false;
+  const base = /^[!#$%&'*+.^_\x60|~\w-]+\/[!#$%&'*+.^_\x60|~\w-]+[ \t]*/u.exec(type);
+  if (!base) return true;
+  const parameter = /;[ \t]*(?:[!#$%&'*+.^_\x60|~\w-]+[ \t]*=[ \t]*(?:"(?:[^"\\]|\\.)*"|[!#$%&'*+.^_\x60|~\w-]+)[ \t]*)?/uy;
+  parameter.lastIndex = base[0].length;
+  while (parameter.lastIndex < type.length) if (!parameter.test(type)) return true;
+  return false;
+}
+
 /** Some storage endpoints reply to expired links with a login or error page
  * even for a successful HEAD or range. Do not expose it as a media file.
  * @param {string | null | undefined} type */
@@ -269,7 +283,7 @@ export function mediaRangeLength(requested, validator, headers, { exact, require
   if (!request || !actual || !request[1] && !request[2]) return;
   if (!matchesMediaValidator(validator, headers)) return;
   const type = headers.get('Content-Type');
-  if (isMediaErrorDocument(type) || /(?:^|,)\s*multipart\//iu.test(type ?? '')) return;
+  if (isAmbiguousMediaType(type) || isMediaErrorDocument(type) || /^multipart\//iu.test(type ?? '')) return;
   if ((headers.get('Content-Encoding') ?? 'identity').toLowerCase() !== 'identity') return;
   const start = BigInt(actual[1]), end = BigInt(actual[2]);
   const total = actual[3] === '*' ? undefined : BigInt(actual[3]);

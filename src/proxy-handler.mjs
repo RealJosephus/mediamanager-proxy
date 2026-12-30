@@ -1,7 +1,8 @@
 // @ts-check
 
 import { byteRangeEnvelope, confirmsEndOfMedia, discardResponse, exactMediaBody, fetchForRequest, hasMediaTransform,
-  isMediaErrorDocument, matchesMediaValidator, mediaModificationDate, mediaRangeLength, mediaResponseBody, singleByteRange } from './media-range.mjs';
+  isAmbiguousMediaType, isMediaErrorDocument, matchesMediaValidator, mediaModificationDate, mediaRangeLength, mediaResponseBody,
+  singleByteRange } from './media-range.mjs';
 import { multipartMediaBody } from './multipart-ranges.mjs';
 import { stripMatroskaBody } from './ebml-strip.mjs';
 import { validWindowLength } from './matroska-elements.mjs';
@@ -441,8 +442,9 @@ export function createProxyFetchHandler() {
     }
     // Storage error pages can echo a signed URL, a filesystem path or credentials.
     // Preserve the status for playback recovery, but never relay the document.
+    const type = upstreamRes.headers.get('Content-Type');
     if (upstreamRes.status !== 206 && (ticket.profileGrant || upstreamRes.status !== 200)
-      || hasMediaTransform(upstreamRes.headers) || isMediaErrorDocument(upstreamRes.headers.get('Content-Type'))) {
+      || hasMediaTransform(upstreamRes.headers) || isAmbiguousMediaType(type) || isMediaErrorDocument(type)) {
       discard();
       return new Response(null, { status: upstreamRes.status >= 400 ? upstreamRes.status : 502, headers: corsHeaders });
     }
@@ -458,7 +460,6 @@ export function createProxyFetchHandler() {
       return new Response('Upstream media must use identity encoding.', { status: 502, headers: corsHeaders });
     }
     let rangeLength;
-    const type = upstreamRes.headers.get('Content-Type');
     const multipart = upstreamRes.status === 206 && !bounds && byteRangeEnvelope(clientRange, type);
     // A 200 response may be a replacement after an If-Range mismatch. It
     // still has to identify one file before we relay its version headers.
@@ -474,7 +475,7 @@ export function createProxyFetchHandler() {
         discard();
         return new Response('Upstream did not serve the requested byte window.', { status: 502, headers: corsHeaders });
       }
-    } else if (contentRange !== null || !multipart && /(?:^|,)\s*multipart\//iu.test(type ?? '')) {
+    } else if (contentRange !== null || !multipart && /^multipart\//iu.test(type ?? '')) {
       discard();
       return new Response('Unexpected upstream byte range.', { status: 502, headers: corsHeaders });
     }

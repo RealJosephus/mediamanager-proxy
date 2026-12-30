@@ -126,6 +126,8 @@ test('malformed, shifted, transformed or incomplete multipart reads cannot finis
     first + second.replace('Content-Range:', 'Range:') + end,
     first + second.replace('video/x-matroska', 'application/problem+json') + end,
     first + second.replace('video/x-matroska', 'application/vnd.api+json') + end,
+    first + second.replace('video/x-matroska', 'video/x-matroska\r\nContent-Type: audio/aac') + end,
+    first + second.replace('video/x-matroska', 'video/x-matroska; note="one,two", video/webm') + end,
     first + second.replace('Content-Range:', '\nContent-Range:') + end,
     first + second.replace('Content-Range:', 'X-Text: ' + 'x'.repeat(16 * 1024) + '\r\nContent-Range:') + end,
   ]) {
